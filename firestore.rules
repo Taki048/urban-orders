@@ -1,0 +1,84 @@
+rules_version = '2';
+// Who can do what:
+//  - Anyone opening the site gets an anonymous Firebase sign-in, but sees nothing until they enter a registered phone number.
+//  - A user's document id is their phone number (digits, with country code). Logging in writes /sessions/{uid} = {phone}.
+//  - Crew: read vendors/products, create their own lists, see and delete their own open lists,
+//    send their own availability and read published shift plans.
+//  - Managers (role 'admin'): everything, including the team and all lists.
+//  - The very first manager is created once through /meta/setup; after that only managers add people.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function sessPath() { return /databases/$(database)/documents/sessions/$(request.auth.uid); }
+    function userPath(c) { return /databases/$(database)/documents/users/$(c); }
+    function myCode() { return get(sessPath()).data.phone; }
+    function member() { return signedIn() && exists(sessPath()) && exists(userPath(myCode())); }
+    function me() { return get(userPath(myCode())).data; }
+    function admin() { return member() && me().role == 'admin'; }
+    function setupDone() { return exists(/databases/$(database)/documents/meta/setup); }
+
+    match /users/{code} {
+      // Knowing a registered phone number is what lets you log in, so numbers can be checked one at a time but never listed.
+      allow get: if signedIn();
+      allow list: if admin();
+      allow create: if admin()
+        || (signedIn() && !setupDone()
+            && existsAfter(/databases/$(database)/documents/meta/setup)
+            && request.resource.data.role == 'admin');
+      allow update: if admin();
+      allow delete: if admin() && code != myCode();
+    }
+
+    match /sessions/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['phone', 'at'])
+        && existsAfter(userPath(request.resource.data.phone));
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+
+    match /meta/{d} {
+      allow read: if false;
+      allow create: if d == 'setup' && signedIn() && !setupDone()
+        && existsAfter(userPath(request.resource.data.phone));
+    }
+
+    match /vendors/{id} {
+      allow read: if member();
+      allow write: if admin();
+    }
+
+    match /products/{id} {
+      allow read: if member();
+      allow write: if admin();
+    }
+
+    match /orders/{id} {
+      allow read: if admin() || (member() && resource.data.userId == me().id);
+      allow create: if member()
+        && request.resource.data.userId == me().id
+        && request.resource.data.status == 'open';
+      allow update: if admin();
+      allow delete: if admin()
+        || (member() && resource.data.userId == me().id && resource.data.status == 'open');
+    }
+
+    // What was sent to each vendor: the order history.
+    match /sends/{id} {
+      allow read, write: if admin();
+    }
+
+    // Availability: one document per person per week (week = date of that Sunday).
+    match /avail/{week}/people/{pid} {
+      allow read: if admin() || (member() && pid == me().id);
+      allow write: if admin()
+        || (member() && pid == me().id && request.resource.data.userId == pid);
+    }
+
+    // Shift plans: managers build them, everyone reads.
+    match /plans/{week} {
+      allow read: if member();
+      allow write: if admin();
+    }
+  }
+}

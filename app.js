@@ -1,0 +1,582 @@
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js';
+import { getAuth, signInAnonymously, onAuthStateChanged, connectAuthEmulator } from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
+import {
+  getFirestore, connectFirestoreEmulator, doc, collection, query, where, orderBy, limit,
+  getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, writeBatch, deleteField
+} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js';
+import CONFIG from './config.js';
+
+/* ---------- helpers ---------- */
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ls = {
+  get(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d } catch { return d } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)) } catch { } }
+};
+const fmt = n => Number.isInteger(n) ? String(n) : String(Math.round(n * 100) / 100);
+const UNITS = ['ק"ג', 'יח׳', 'ארגז', 'קרטון', 'צרור', 'חבילה', 'שקית', 'בקבוק', 'ליטר', 'מגש'];
+const DAYS = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
+const DS = ['א׳', 'ב׳', 'ג׳', 'ד׳', 'ה׳', 'ו׳', 'ש׳'];
+const SHIFTS = CONFIG.shifts || [{ k: 'open', label: 'פתיחה' }, { k: 'close', label: 'סגירה' }];
+const rid = () => crypto.getRandomValues(new Uint32Array(2)).reduce((s, n) => s + n.toString(36), '');
+const URL_APP = location.origin + location.pathname;
+function phoneId(p) {
+  const raw = String(p || '').trim(); let d = raw.replace(/\D/g, '');
+  if (!d) return '';
+  if (raw.startsWith('+')) return d;
+  if (d.startsWith('00')) return d.slice(2);
+  if (d.startsWith('0') && CONFIG.countryCode) return CONFIG.countryCode + d.slice(1);
+  return d;
+}
+function phoneShow(p) { const d = phoneId(p); const cc = CONFIG.countryCode || ''; return cc && d.startsWith(cc) ? '0' + d.slice(cc.length) : (p || '') }
+const pad = n => String(n).padStart(2, '0');
+const dkey = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const addDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+const weekStart = d => addDays(d, -d.getDay());
+const parseKey = k => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d) };
+const dm = d => `${d.getDate()}.${d.getMonth() + 1}`;
+const weekLabel = k => { const s = parseKey(k); return `${dm(s)}–${dm(addDays(s, 6))}` };
+function when(ms) {
+  if (!ms) return ''; const d = new Date(ms), t = new Date();
+  const hm = d.toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === t.toDateString() ? 'היום ' + hm : d.toLocaleDateString('he-IL', { weekday: 'short', day: 'numeric', month: 'numeric' }) + ' ' + hm;
+}
+const itemsText = items => (items || []).map(i => esc(i.name) + ' ' + fmt(+i.qty || 0)).join(', ');
+const plural = (n, one, many) => n === 1 ? one : `${n} ${many}`;
+
+/* ---------- state ---------- */
+const nextWeek = dkey(addDays(weekStart(new Date()), 7));
+const S = {
+  state: 'loading', me: null, view: 'order', mtab: 'vendors', stab: 'build',
+  vendors: [], products: [], orders: [], users: [], sends: [],
+  vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}),
+  filter: '', open: {}, pending: false, setup: false, err: '', hv: '',
+  week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
+};
+const isAdmin = () => S.me?.role === 'admin';
+const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note) };
+const vById = id => S.vendors.find(v => v.id === id);
+const prodsOf = vid => S.products.filter(p => p.vendorId === vid);
+const openOrders = () => S.orders.filter(o => o.status === 'open');
+const myOpen = () => S.orders.filter(o => o.userId === S.me?.id && o.status === 'open');
+const draftCount = vid => Object.values(S.cart[vid] || {}).filter(q => q > 0).length + (S.extra[vid] || []).length;
+$('#title').textContent = CONFIG.title || 'הזמנות';
+document.title = CONFIG.title || 'הזמנות';
+
+/* ---------- toast ---------- */
+const toastEl = $('#toast'); let tt;
+function toast(m, undo) {
+  toastEl.innerHTML = `<span>${esc(m)}</span>${undo ? '<button type="button">ביטול</button>' : ''}`;
+  if (undo) toastEl.querySelector('button').onclick = () => { toastEl.classList.remove('show'); undo() };
+  toastEl.classList.add('show'); clearTimeout(tt); tt = setTimeout(() => toastEl.classList.remove('show'), undo ? 7000 : 2800);
+}
+function errMsg(e) {
+  const c = e?.code || '';
+  if (c.includes('permission-denied')) return 'אין לך הרשאה לפעולה הזאת.';
+  if (c.includes('unavailable')) return 'אין חיבור לשרת. בדקו את האינטרנט.';
+  return 'משהו השתבש. נסו שוב.';
+}
+async function act(fn, ok, undo) { try { await fn(); if (ok) toast(ok, undo); return true } catch (e) { console.error(e); toast(errMsg(e)); return false } }
+function arm(btn, label = 'לחצו שוב') {
+  if (btn.classList.contains('armed')) return true;
+  const t = btn.textContent; btn.classList.add('armed'); btn.textContent = label;
+  setTimeout(() => { btn.classList.remove('armed'); btn.textContent = t }, 3000); return false;
+}
+
+/* ---------- firebase ---------- */
+let fs, auth, uid = null, unsubs = [], wkUnsubs = [];
+if (!CONFIG.firebase?.apiKey) {
+  S.state = 'noconfig';
+} else {
+  const app = initializeApp(CONFIG.firebase);
+  auth = getAuth(app); fs = getFirestore(app);
+  if (CONFIG.emulator) { connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true }); connectFirestoreEmulator(fs, '127.0.0.1', 8080) }
+  onAuthStateChanged(auth, async u => {
+    if (!u) {
+      try { await signInAnonymously(auth) } catch (e) { console.error(e); S.state = 'error'; S.err = 'ההתחברות לשרת נכשלה. נסו לרענן את הדף.'; render(true) }
+      return;
+    }
+    uid = u.uid; restore();
+  });
+}
+const D = (...p) => doc(fs, ...p);
+
+async function restore() {
+  try {
+    const s = await getDoc(D('sessions', uid));
+    if (s.exists()) { const ph = s.data().phone; const u = await getDoc(D('users', ph)); if (u.exists()) return setMe(ph, u.data()) }
+  } catch (e) { console.error(e) }
+  S.me = null; S.state = 'login'; render(true);
+}
+function stopAll() { unsubs.forEach(f => f()); unsubs = []; stopWeek() }
+function stopWeek() { wkUnsubs.forEach(f => f()); wkUnsubs = [] }
+function setMe(phone, data, force = true) {
+  const roleChanged = S.me && S.me.role !== data.role;
+  S.me = { phone, ...data }; S.state = 'ready';
+  if (!unsubs.length || roleChanged) subscribe();
+  render(force || roleChanged);
+}
+const fail = e => {
+  console.error(e);
+  if (e.code === 'permission-denied' && !S.me) return;
+  if (e.code === 'permission-denied') { banner(''); logout('הגישה שלך הוסרה. דברו עם מנהל.') }
+  else banner('החיבור נותק. הרשימה תתעדכן כשהרשת תחזור.');
+};
+const live = (q, key) => onSnapshot(q, s => { S[key] = s.docs.map(d => ({ id: d.id, ...d.data() })); banner(''); render() }, fail);
+function subscribe() {
+  stopAll();
+  const ph = S.me.phone;
+  unsubs.push(onSnapshot(D('users', ph), s => { if (!s.exists()) return logout('הגישה שלך הוסרה. דברו עם מנהל.'); setMe(ph, s.data(), false) }, fail));
+  unsubs.push(live(query(collection(fs, 'vendors'), orderBy('sort')), 'vendors'));
+  unsubs.push(live(query(collection(fs, 'products'), orderBy('sort')), 'products'));
+  if (isAdmin()) {
+    unsubs.push(live(query(collection(fs, 'orders'), where('status', '==', 'open')), 'orders'));
+    unsubs.push(live(query(collection(fs, 'sends'), orderBy('at', 'desc'), limit(300)), 'sends'));
+    unsubs.push(onSnapshot(collection(fs, 'users'), s => { S.users = s.docs.map(d => ({ key: d.id, ...d.data() })).sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name, 'he') : a.role === 'admin' ? -1 : 1)); render() }, fail));
+  } else {
+    unsubs.push(live(query(collection(fs, 'orders'), where('userId', '==', S.me.id), where('status', '==', 'open')), 'orders'));
+  }
+  subscribeWeek();
+}
+function subscribeWeek() {
+  stopWeek(); S.myAvail = null; S.avDraft = null; S.avDirty = false; S.allAvail = []; S.plan = null;
+  const w = S.week;
+  wkUnsubs.push(onSnapshot(D('avail', w, 'people', S.me.id), s => {
+    S.myAvail = s.exists() ? s.data() : { days: {}, note: '' };
+    if (!S.avDirty) S.avDraft = JSON.parse(JSON.stringify({ days: S.myAvail.days || {}, note: S.myAvail.note || '' }));
+    render();
+  }, fail));
+  wkUnsubs.push(onSnapshot(D('plans', w), s => { S.plan = s.exists() ? s.data() : null; render() }, fail));
+  if (isAdmin()) wkUnsubs.push(onSnapshot(collection(fs, 'avail', w, 'people'), s => { S.allAvail = s.docs.map(d => ({ id: d.id, ...d.data() })); render() }, fail));
+}
+async function logout(msg) {
+  stopAll();
+  try { if (uid) await deleteDoc(D('sessions', uid)) } catch { }
+  Object.assign(S, { me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
+  location.hash = ''; render(true); if (msg) toast(msg);
+}
+
+/* ---------- render ---------- */
+function banner(t) { $('#banner').innerHTML = t ? `<div class="banner">${esc(t)}</div>` : '' }
+function focusedInput() { const a = document.activeElement; return a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && $('#main').contains(a) }
+function render(force) {
+  if (!force && focusedInput()) { S.pending = true; return }
+  S.pending = false;
+  const m = $('#main'), nav = $('#nav'), me = $('#me');
+  setFoot(false);
+  const ready = S.state === 'ready';
+  me.hidden = !ready; if (ready) me.textContent = S.me.name + ' · יציאה';
+  nav.hidden = !ready;
+  let v = S.view; if (!isAdmin() && !['order', 'shifts'].includes(v)) v = 'order';
+  const n = isAdmin() ? new Set(openOrders().map(o => o.vendorId)).size : 0;
+  nav.querySelectorAll('a').forEach(a => {
+    a.hidden = a.hasAttribute('data-adm') && !isAdmin();
+    a.toggleAttribute('aria-current', a.dataset.v === v);
+    if (a.dataset.v === 'totals') a.innerHTML = 'להזמנה' + (n ? `<span class="n">${n}</span>` : '');
+  });
+  const oo = openOrders().length;
+  $('#sub').textContent = !ready ? 'מסמנים מה חסר, והכל מצטבר לרשימה אחת לכל ספק.'
+    : isAdmin() ? (oo ? `${plural(oo, 'רשימה אחת פתוחה', 'רשימות פתוחות')} מהצוות, ${plural(n, 'ספק אחד', 'ספקים')} להזמין מהם.` : 'אין כרגע מה להזמין.')
+      : `היי ${S.me.name}, מה חסר היום?`;
+  if (S.state === 'noconfig') m.innerHTML = `<div class="empty"><h2>כמעט מוכן</h2><p>צריך להוסיף את הגדרות Firebase לקובץ config.js.</p></div>`;
+  else if (S.state === 'error') m.innerHTML = `<div class="empty"><h2>אין חיבור</h2><p>${esc(S.err)}</p></div>`;
+  else if (S.state === 'loading') m.innerHTML = '<p class="mut">טוען…</p>';
+  else if (S.state === 'login') renderLogin(m);
+  else if (v === 'order') renderOrder(m);
+  else if (v === 'totals') renderTotals(m);
+  else if (v === 'shifts') renderShifts(m);
+  else if (v === 'history') renderHistory(m);
+  else renderManage(m);
+}
+function setFoot(on) { $('#foot').hidden = !on; document.body.classList.toggle('hasfoot', on) }
+document.addEventListener('focusout', () => setTimeout(() => { if (S.pending && !focusedInput()) render(true) }, 0));
+
+/* ---------- login / setup ---------- */
+function renderLogin(m) {
+  if (S.setup) {
+    m.innerHTML = `<h2>הגדרה ראשונה</h2><p class="mut">יוצר את חשבון המנהל הראשון. עובד רק פעם אחת.</p>
+    <form id="setupF"><label for="sn">שם</label><input id="sn" required autocomplete="name">
+    <label for="sp">טלפון</label><input id="sp" type="tel" inputmode="tel" required autocomplete="tel" placeholder="050-0000000">
+    <p><button class="btn wide">יצירת חשבון מנהל</button></p></form><button class="link" data-act="nosetup">חזרה לכניסה</button>`; return;
+  }
+  m.innerHTML = `<h2>כניסה</h2><p class="mut">הכניסו את מספר הטלפון שלכם.</p>
+  <form id="loginF"><input id="lc" type="tel" inputmode="tel" autocomplete="tel" aria-label="מספר טלפון" placeholder="050-0000000" style="font-size:24px;text-align:center;direction:ltr">
+  <p id="lerr" class="small" style="color:var(--acc)"></p><button class="btn wide">כניסה</button></form>
+  <p class="small mut" style="margin-top:28px">פעם ראשונה שמקימים את האפליקציה? <button class="link" data-act="setup">יצירת מנהל ראשון</button></p>`;
+}
+
+/* ---------- order ---------- */
+function renderOrder(m) {
+  if (!S.vid || !vById(S.vid)) {
+    S.vid = null;
+    const mine = myOpen();
+    m.innerHTML = `<h2>בחרו ספק</h2><p class="mut">מסמנים מה צריך ושולחים. אפשר לשלוח כמה רשימות שרוצים.</p>
+    ${S.vendors.length ? `<div class="grid">${S.vendors.map(v => { const d = draftCount(v.id); return `<button class="vend" data-act="pick" data-id="${esc(v.id)}"><b>${esc(v.name)}</b><span class="mut small">${prodsOf(v.id).length} פריטים</span>${d ? `<span class="badge">${d} בטיוטה</span>` : ''}</button>` }).join('')}</div>`
+      : `<div class="empty"><h2>עוד אין ספקים</h2><p>${isAdmin() ? 'הוסיפו ספקים ומוצרים בניהול.' : 'מנהל צריך להוסיף ספקים קודם.'}</p>${isAdmin() ? '<a class="btn" href="#manage">הוספת ספקים</a>' : ''}</div>`}
+    ${mine.length ? `<div class="sec"><h3>הרשימות שלך שמחכות להזמנה</h3>${mine.map(o => `<div class="who"><div><b>${esc(o.vendorName)}</b> <span class="mut small">· ${when(o.created)}</span><br><span class="small">${itemsText(o.items)}</span></div><button class="mini danger" data-act="delOrder" data-id="${esc(o.id)}">מחיקה</button></div>`).join('')}</div>` : ''}`;
+    return;
+  }
+  const v = vById(S.vid), ps = prodsOf(v.id), c = S.cart[v.id] || {};
+  m.innerHTML = `<div class="back"><button class="link" data-act="vback">→ חזרה לספקים</button></div>
+  <h2>${esc(v.name)}</h2>
+  ${ps.length > 8 ? `<input id="flt" type="search" placeholder="חיפוש ב-${ps.length} פריטים" aria-label="חיפוש" value="${esc(S.filter)}" style="margin-top:8px">` : ''}
+  <div id="plist" style="margin-top:8px">${ps.length ? ps.map(p => { const q = c[p.id] || 0; return `<div class="row${q ? ' on' : ''}" data-pid="${esc(p.id)}" data-k="${esc((p.name || '').toLowerCase())}"><button class="tick" data-act="tick" data-pid="${esc(p.id)}"><span class="box"></span><span><span class="nm">${esc(p.name)}</span> <span class="un">${esc(p.unit || '')}</span></span></button><div class="step"><button class="m" data-act="dec" data-pid="${esc(p.id)}" aria-label="פחות ${esc(p.name)}">−</button><b>${q ? fmt(q) : ''}</b><button class="p" data-act="inc" data-pid="${esc(p.id)}" aria-label="עוד ${esc(p.name)}">+</button></div></div>` }).join('') : '<p class="mut">אין עדיין מוצרים לספק הזה. אפשר להוסיף למטה.</p>'}</div>
+  <div class="sec"><h3>משהו שלא ברשימה?</h3><div id="xlist"></div>
+  <form class="addx" id="xF"><input id="xn" placeholder="פריט, למשל קומקווט" aria-label="פריט נוסף"><input id="xq" class="q" inputmode="decimal" value="1" aria-label="כמות"><button class="btn" aria-label="הוספה">+</button></form></div>
+  <div class="sec"><label for="note">הערה <span class="mut">(לא חובה)</span></label><textarea id="note" placeholder="למשל: אבוקדו בשל, צריך עד שישי">${esc(S.note[v.id] || '')}</textarea></div>`;
+  applyFilter(); paintExtras(); paintFoot(); setFoot(true);
+}
+function applyFilter() { const f = S.filter.trim().toLowerCase(); document.querySelectorAll('#plist .row').forEach(r => r.hidden = !!f && !r.dataset.k.includes(f)) }
+function paintRow(pid) { const r = document.querySelector(`#plist .row[data-pid="${CSS.escape(pid)}"]`); if (!r) return; const q = (S.cart[S.vid] || {})[pid] || 0; r.classList.toggle('on', q > 0); r.querySelector('.step b').textContent = q ? fmt(q) : '' }
+function paintExtras() { const x = S.extra[S.vid] || [], el = $('#xlist'); if (!el) return; el.innerHTML = x.map((it, i) => `<div class="row on"><div class="tick"><span class="box"></span><span class="nm">${esc(it.name)}</span></div><div class="step"><button class="m" data-act="xdec" data-i="${i}" aria-label="פחות">−</button><b>${fmt(it.qty)}</b><button class="p" data-act="xinc" data-i="${i}" aria-label="עוד">+</button></div></div>`).join('') }
+function paintFoot() { const n = draftCount(S.vid), b = $('#sendBtn'); b.textContent = n ? `שליחת רשימה · ${plural(n, 'פריט אחד', 'פריטים')}` : 'שליחת רשימה'; b.disabled = !n; $('#clearBtn').disabled = !n }
+function setQty(pid, q) { const c = S.cart[S.vid] || (S.cart[S.vid] = {}); if (q > 0) c[pid] = q; else delete c[pid]; saveDraft(); paintRow(pid); paintFoot() }
+
+async function sendList() {
+  const v = vById(S.vid); if (!v) return;
+  const c = S.cart[v.id] || {}, items = [];
+  for (const p of prodsOf(v.id)) if (c[p.id] > 0) items.push({ pid: p.id, name: p.name, unit: p.unit || '', qty: c[p.id] });
+  for (const x of S.extra[v.id] || []) items.push({ pid: null, name: x.name, unit: '', qty: x.qty });
+  if (!items.length) return;
+  const b = $('#sendBtn'); b.disabled = true; b.textContent = 'שולח…';
+  try {
+    await setDoc(doc(collection(fs, 'orders')), { userId: S.me.id, who: S.me.name, vendorId: v.id, vendorName: v.name, items, note: (S.note[v.id] || '').trim(), status: 'open', created: Date.now() });
+    delete S.cart[v.id]; delete S.extra[v.id]; delete S.note[v.id]; saveDraft();
+    S.vid = null; S.filter = ''; render(true); scrollTo(0, 0); toast(`נשלח: ${plural(items.length, 'פריט אחד', 'פריטים')} ל${v.name}`);
+  } catch (e) { console.error(e); toast(errMsg(e)); paintFoot() }
+}
+
+/* ---------- to order (admin) ---------- */
+const lineKey = it => (it.pid && S.products.some(p => p.id === it.pid)) ? it.pid : 'x:' + String(it.name).trim().toLowerCase() + '|' + (it.unit || '');
+function groups() {
+  const g = new Map();
+  for (const o of openOrders()) {
+    const key = vById(o.vendorId) ? o.vendorId : 'n:' + o.vendorName;
+    if (!g.has(key)) g.set(key, { key, vid: o.vendorId, v: vById(o.vendorId), name: vById(o.vendorId)?.name || o.vendorName || 'ספק', orders: [], lines: new Map(), notes: [] });
+    const G = g.get(key); G.orders.push(o);
+    if (o.note) G.notes.push({ who: o.who, note: o.note });
+    for (const it of o.items || []) {
+      const k = lineKey(it), p = S.products.find(x => x.id === it.pid);
+      if (!G.lines.has(k)) G.lines.set(k, { k, name: p ? p.name : it.name, unit: p ? p.unit || '' : it.unit || '', qty: 0, who: new Map(), sort: p ? p.sort || 0 : Infinity });
+      const L = G.lines.get(k), q = +it.qty || 0; L.qty += q; L.who.set(o.who, (L.who.get(o.who) || 0) + q);
+    }
+  }
+  for (const G of g.values()) G.list = [...G.lines.values()].sort((a, b) => a.sort - b.sort);
+  const order = S.vendors.map(v => v.id);
+  return [...g.values()].filter(G => G.list.length).sort((a, b) => { const i = order.indexOf(a.vid), j = order.indexOf(b.vid); return (i < 0 ? 1e9 : i) - (j < 0 ? 1e9 : j) });
+}
+const lineText = L => `${L.name} – ${fmt(L.qty)}${L.unit ? ' ' + L.unit : ''}`;
+function messageText(v, list) {
+  const head = (v?.msgHead ?? '').trim() || CONFIG.messageHead || '';
+  const foot = (v?.msgFoot ?? '').trim();
+  return [head, list.map(lineText).join('\n'), foot].filter(Boolean).join('\n');
+}
+let lastGroups = [];
+function renderTotals(m) {
+  const gs = lastGroups = groups();
+  m.innerHTML = `<h2>להזמנה</h2><p class="mut">כל הרשימות הפתוחות, מחוברות לפי ספק. אחרי שליחה הן יורדות מכאן ונשמרות בהיסטוריה.</p>
+  ${gs.length ? gs.map((G, gi) => {
+    const ppl = [...new Set(G.orders.map(o => o.who))], ph = phoneId(G.v?.phone), via = G.v?.via || 'whatsapp';
+    return `<div class="card hot"><div class="chead"><h3>${esc(G.name)}</h3><span class="mut small">${plural(G.list.length, 'פריט אחד', 'פריטים')} · מ${ppl.map(esc).join(', ')}</span></div>
+    ${G.list.map(L => `<div class="line"><span class="q">${fmt(L.qty)}<span class="un"> ${esc(L.unit)}</span></span><span class="n">${esc(L.name)}${ppl.length > 1 ? `<span class="w">${[...L.who].map(([w, q]) => esc(w) + ' ' + fmt(q)).join(' · ')}</span>` : ''}</span><button class="got" data-act="got" data-g="${gi}" data-k="${esc(L.k)}" aria-label="כבר הוזמן: ${esc(L.name)}">הוזמן</button></div>`).join('')}
+    ${G.notes.map(n => `<div class="list-note"><b>${esc(n.who)}:</b> ${esc(n.note)}</div>`).join('')}
+    <div class="acts">
+      ${ph ? `<button class="btn ${via === 'whatsapp' ? 'wa' : ''}" data-act="send" data-g="${gi}">שליחה ב${via === 'sms' ? 'SMS' : 'וואטסאפ'}</button>` : ''}
+      <button class="btn ghost" data-act="copy" data-g="${gi}">העתקה</button>
+      <button class="btn ghost" data-act="ordered" data-g="${gi}">סימון כהוזמן</button>
+    </div>
+    ${ph ? '' : `<p class="small mut">הוסיפו טלפון ל${esc(G.name)} בניהול כדי לשלוח בוואטסאפ בלחיצה.</p>`}
+    <div id="cb${gi}"></div>
+    <details class="sec"><summary>${plural(G.orders.length, 'רשימה אחת', 'רשימות')} לפי אנשים</summary>${G.orders.map(o => `<div class="who"><div><b>${esc(o.who)}</b> <span class="mut small">· ${when(o.created)}</span><br><span class="small">${itemsText(o.items)}</span></div><button class="mini danger" data-act="delOrder" data-id="${esc(o.id)}">מחיקה</button></div>`).join('')}</details></div>`
+  }).join('') : `<div class="empty"><h2>הכל הוזמן</h2><p>כשהצוות ישלח רשימות הן יופיעו כאן, מחוברות לפי ספק ומוכנות לשליחה.</p></div>`}`;
+}
+function snapOrders(orders) { return orders.map(o => ({ id: o.id, items: o.items || [], doneItems: o.doneItems || [], status: o.status })) }
+async function restore_(snap, sendId) {
+  await act(async () => {
+    const b = writeBatch(fs);
+    for (const s of snap) b.update(D('orders', s.id), { items: s.items, doneItems: s.doneItems, status: s.status, orderedAt: deleteField(), orderedBy: deleteField() });
+    if (sendId) b.delete(D('sends', sendId));
+    await b.commit();
+  }, 'בוטל, חזר לרשימה');
+}
+async function markOrdered(G, via, label) {
+  const snap = snapOrders(G.orders), t = Date.now(), b = writeBatch(fs), sref = doc(collection(fs, 'sends'));
+  for (const o of G.orders) b.update(D('orders', o.id), { status: 'ordered', orderedAt: t, orderedBy: S.me.name });
+  b.set(sref, { vendorId: G.vid || '', vendorName: G.name, via, text: messageText(G.v, G.list), lines: G.list.map(L => ({ name: L.name, unit: L.unit, qty: L.qty, who: [...L.who.keys()] })), orders: G.orders.map(o => ({ id: o.id, who: o.who, note: o.note || '' })), at: t, by: S.me.name });
+  await act(() => b.commit(), label || `${G.name} סומן כהוזמן`, () => restore_(snap, sref.id));
+}
+async function gotLine(G, k) {
+  const touched = G.orders.filter(o => (o.items || []).some(it => lineKey(it) === k));
+  const L = G.lines.get(k), snap = snapOrders(touched), t = Date.now(), b = writeBatch(fs), sref = doc(collection(fs, 'sends'));
+  for (const o of touched) {
+    const keep = o.items.filter(it => lineKey(it) !== k), gone = o.items.filter(it => lineKey(it) === k);
+    const upd = { items: keep, doneItems: [...(o.doneItems || []), ...gone.map(it => ({ ...it, at: t }))] };
+    if (!keep.length) Object.assign(upd, { status: 'ordered', orderedAt: t, orderedBy: S.me.name });
+    b.update(D('orders', o.id), upd);
+  }
+  b.set(sref, { vendorId: G.vid || '', vendorName: G.name, via: 'item', text: lineText(L), lines: [{ name: L.name, unit: L.unit, qty: L.qty, who: [...L.who.keys()] }], orders: touched.map(o => ({ id: o.id, who: o.who, note: '' })), at: t, by: S.me.name });
+  await act(() => b.commit(), `${L?.name || 'פריט'} ירד מהרשימה`, () => restore_(snap, sref.id));
+}
+
+/* ---------- history (admin) ---------- */
+function renderHistory(m) {
+  const vs = [...new Set(S.sends.map(s => s.vendorName))];
+  const list = S.sends.filter(s => !S.hv || s.vendorName === S.hv);
+  const byDay = new Map();
+  for (const s of list) { const k = new Date(s.at).toLocaleDateString('he-IL', { weekday: 'long', day: 'numeric', month: 'numeric', year: 'numeric' }); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(s) }
+  const VIA = { whatsapp: 'וואטסאפ', sms: 'SMS', manual: 'סומן ידנית', item: 'פריט בודד' };
+  m.innerHTML = `<h2>היסטוריית הזמנות</h2><p class="mut">כל מה שנשלח לספקים, מהחדש לישן.</p>
+  ${vs.length > 1 ? `<label for="hv">ספק</label><select id="hv"><option value="">כל הספקים</option>${vs.map(v => `<option${v === S.hv ? ' selected' : ''}>${esc(v)}</option>`).join('')}</select>` : ''}
+  ${list.length ? [...byDay].map(([day, ss]) => `<div class="sec"><h3>${esc(day)}</h3>${ss.map(s => `<details class="card"><summary>${esc(s.vendorName)} <span class="mut small">· ${plural((s.lines || []).length, 'פריט אחד', 'פריטים')} · ${new Date(s.at).toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' })}</span></summary>
+    ${(s.lines || []).map(L => `<div class="line"><span class="q">${fmt(L.qty)}<span class="un"> ${esc(L.unit)}</span></span><span class="n">${esc(L.name)}<span class="w">${(L.who || []).map(esc).join(', ')}</span></span></div>`).join('')}
+    <p class="small mut">${esc(VIA[s.via] || '')} · ${esc(s.by)}${(s.orders || []).some(o => o.note) ? ' · הערות: ' + s.orders.filter(o => o.note).map(o => esc(o.who) + ': ' + esc(o.note)).join(' | ') : ''}</p>
+    <div class="acts"><button class="mini" data-act="again" data-id="${esc(s.id)}">הזמנה חוזרת</button></div></details>`).join('')}</div>`).join('')
+    : '<div class="empty"><h2>עוד אין היסטוריה</h2><p>כל הזמנה שתישלח לספק תישמר כאן.</p></div>'}`;
+}
+
+/* ---------- shifts ---------- */
+const AV = { y: 'יכול', n: 'לא יכול' };
+function weekNav() { return `<div class="wk"><button class="mini" data-act="wk" data-d="-7" aria-label="שבוע קודם">→</button><b>שבוע ${weekLabel(S.week)}</b><button class="mini" data-act="wk" data-d="7" aria-label="שבוע הבא">←</button></div>` }
+function planText(plan, onlyId) {
+  const s = parseKey(S.week), rows = [];
+  for (let d = 0; d < 7; d++) {
+    const parts = SHIFTS.map(sh => { const ppl = (plan?.days?.[d]?.[sh.k] || []).filter(p => !onlyId || p.id === onlyId); return ppl.length ? (onlyId ? sh.label : `${sh.label}: ${ppl.map(p => p.name).join(', ')}`) : '' }).filter(Boolean);
+    if (parts.length) rows.push(`${DAYS[d]} ${dm(addDays(s, d))} – ${parts.join(onlyId ? ' + ' : ' | ')}`);
+  }
+  return rows;
+}
+function renderShifts(m) {
+  const seg = isAdmin() ? `<div class="seg" role="group" aria-label="משמרות"><button data-act="stab" data-t="build" aria-pressed="${S.stab === 'build'}">סידור</button><button data-act="stab" data-t="mine" aria-pressed="${S.stab === 'mine'}">הזמינות שלי</button></div>` : '';
+  if (isAdmin() && S.stab === 'build') { m.innerHTML = seg + weekNav() + buildView(); return }
+  const plan = S.plan?.published ? S.plan : null, mine = plan ? planText(plan, S.me.id) : [];
+  const d0 = parseKey(S.week), dr = S.avDraft;
+  m.innerHTML = `${seg}${weekNav()}
+  ${plan ? `<div class="card hot"><h3 style="margin:0 0 6px">הסידור שלך</h3>${mine.length ? mine.map(r => `<div>${esc(r)}</div>`).join('') : '<p class="mut">לא שובצת השבוע.</p>'}
+    <details class="sec"><summary>הסידור המלא</summary>${planText(plan).map(r => `<div class="small">${esc(r)}</div>`).join('')}</details></div>` : ''}
+  <h2 style="margin-top:18px">מתי אפשר לעבוד?</h2><p class="mut">לחיצה אחת: יכול. שתיים: לא יכול. שלוש: ריק.</p>
+  ${dr ? `<div>${DAYS.map((name, d) => `<div class="av"><div class="d">${name}<small>${dm(addDays(d0, d))}</small></div>${SHIFTS.map(sh => { const st = dr.days?.[d]?.[sh.k] || ''; return `<button class="sb ${st}" data-act="av" data-d="${d}" data-s="${sh.k}" aria-label="${name} ${sh.label}: ${AV[st] || 'לא סומן'}">${sh.label}${st ? ' · ' + AV[st] : ''}</button>` }).join('')}</div>`).join('')}</div>
+  <div class="acts"><button class="mini" data-act="avall">יכול הכל</button><button class="mini" data-act="avclear">ניקוי</button></div>
+  <label for="avn">הערות <span class="mut">(לא חובה)</span></label><textarea id="avn" placeholder="למשל: ביום שלישי רק עד 22:00">${esc(dr.note || '')}</textarea>
+  <p><button class="btn wide" data-act="avsave"${S.avDirty ? '' : ' disabled'}>${S.avDirty ? 'שליחת זמינות' : S.myAvail?.updated ? 'נשלח ✓' : 'שליחת זמינות'}</button></p>
+  ${S.myAvail?.updated ? `<p class="small mut">עודכן ${when(S.myAvail.updated)}</p>` : ''}` : '<p class="mut">טוען…</p>'}`;
+}
+function buildView() {
+  const users = S.users, d0 = parseKey(S.week);
+  const av = new Map(S.allAvail.map(a => [a.id, a]));
+  const st = (u, d, k) => av.get(u.id)?.days?.[d]?.[k] || '';
+  const plan = S.plan || { days: {} };
+  const assigned = (d, k, id) => (plan.days?.[d]?.[k] || []).some(p => p.id === id);
+  const answered = S.allAvail.length;
+  const notes = S.allAvail.filter(a => a.note);
+  const table = `<div class="tbl"><table><thead><tr><th>שם</th>${DS.map((n, d) => `<th>${n}<br><span class="mut">${dm(addDays(d0, d))}</span></th>`).join('')}</tr></thead><tbody>
+    ${users.map(u => `<tr><td>${esc(u.name)}${av.has(u.id) ? '' : ' <span class="mut">·</span>'}</td>${DS.map((_, d) => `<td>${SHIFTS.map(sh => `<span class="dot ${st(u, d, sh.k)}" title="${sh.label}">${sh.label[0]}</span>`).join('')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+    <div class="legend"><span><span class="dot y">פ</span> יכול</span><span><span class="dot n">פ</span> לא יכול</span><span><span class="dot">פ</span> לא ענה</span><span>${SHIFTS.map(s => s.label[0] + ' = ' + s.label).join(' · ')}</span></div>`;
+  const people = (d, k) => [...users].sort((a, b) => { const r = x => ({ y: 0, '': 1, n: 2 })[st(x, d, k)]; return r(a) - r(b) });
+  const pub = S.plan?.published;
+  return `<h2>זמינות הצוות</h2><p class="mut">${answered} מתוך ${users.length} שלחו זמינות לשבוע הזה.</p>${table}
+  ${notes.length ? `<div class="sec"><h3>הערות</h3>${notes.map(a => `<div class="list-note"><b>${esc(a.name)}:</b> ${esc(a.note)}</div>`).join('')}</div>` : ''}
+  <h2 style="margin-top:28px">בניית סידור</h2><p class="mut">לוחצים על שם כדי לשבץ. ירוק מלא = משובץ. מסגרת ירוקה = יכול, אדומה = לא יכול.</p>
+  ${DAYS.map((name, d) => `<div class="card"><h3 style="margin:0">${name} ${dm(addDays(d0, d))}</h3>${SHIFTS.map(sh => `<div class="shift"><b>${sh.label}</b><div class="chips">${people(d, sh.k).map(u => `<button class="pc ${st(u, d, sh.k)}${assigned(d, sh.k, u.id) ? ' on' : ''}" data-act="assign" data-d="${d}" data-s="${sh.k}" data-id="${esc(u.id)}">${esc(u.name)}</button>`).join('')}</div></div>`).join('')}</div>`).join('')}
+  <div class="card hot"><h3 style="margin:0 0 6px">שליחה לצוות</h3><p class="small mut">${pub ? `פורסם ${when(S.plan.publishedAt)}. שינויים נשמרים ומתעדכנים לכולם.` : 'הצוות יראה את הסידור באפליקציה אחרי פרסום.'}</p>
+  <div class="acts"><button class="btn" data-act="publish">${pub ? 'עדכון ופרסום' : 'פרסום לצוות'}</button><button class="btn wa" data-act="sendgroup">שליחה לקבוצה בוואטסאפ</button></div>
+  <details class="sec"><summary>שליחה אישית לכל אחד</summary>${users.map(u => { const rows = planText(plan, u.id), ph = phoneId(u.phone); return `<div class="who"><div><b>${esc(u.name)}</b><br><span class="small mut">${rows.length ? rows.map(esc).join('<br>') : 'לא משובץ'}</span></div>${ph && rows.length ? `<a class="mini" target="_blank" rel="noopener" href="https://wa.me/${ph}?text=${encodeURIComponent(`היי ${u.name}, המשמרות שלך לשבוע ${weekLabel(S.week)}:\n${rows.join('\n')}`)}">וואטסאפ</a>` : ''}</div>` }).join('')}</details></div>`;
+}
+
+/* ---------- manage (admin) ---------- */
+function renderManage(m) {
+  const tab = S.mtab;
+  const seg = `<div class="seg" role="group" aria-label="ניהול"><button data-act="mtab" data-t="vendors" aria-pressed="${tab === 'vendors'}">ספקים ומוצרים</button><button data-act="mtab" data-t="team" aria-pressed="${tab === 'team'}">צוות</button></div>`;
+  if (tab === 'team') {
+    m.innerHTML = `${seg}<h2 style="margin-top:14px">צוות</h2><p class="mut">כל אחד נכנס עם מספר הטלפון שלו. מנהלים רואים הכל, שולחים הזמנות ובונים סידור.</p>
+    <form id="uF" class="card"><h3 style="margin:0">הוספת איש צוות</h3><div class="two"><div><label for="un">שם</label><input id="un" required></div><div><label for="up">טלפון</label><input id="up" type="tel" inputmode="tel" required placeholder="050-0000000"></div></div>
+    <label for="ur">תפקיד</label><select id="ur"><option value="crew">צוות: שולח רשימות וזמינות</option><option value="admin">מנהל: גם מזמין, בונה סידור ועורך</option></select>
+    <p><button class="btn wide">הוספה</button></p></form>
+    <div class="sec">${S.users.map((u, i) => `<div class="who"><div><b>${esc(u.name)}</b> <span class="tag${u.role === 'admin' ? ' adm' : ''}">${u.role === 'admin' ? 'מנהל' : 'צוות'}</span>${u.key === S.me.phone ? ' <span class="mut small">(את/ה)</span>' : ''}
+      ${u.key === S.me.phone ? `<br><span class="small mut" dir="ltr">${esc(phoneShow(u.phone))}</span>` : `<input class="small" style="margin-top:6px;min-height:40px;direction:ltr;text-align:right" type="tel" aria-label="טלפון של ${esc(u.name)}" data-uphone="${esc(u.key)}" value="${esc(u.phone ? phoneShow(u.phone) : '')}" placeholder="חסר טלפון – הוסיפו כדי שיוכל להיכנס">`}</div>
+      ${inviteLink(u)}
+      ${u.key === S.me.phone ? '' : `<button class="mini" data-act="role" data-key="${esc(u.key)}">${u.role === 'admin' ? 'להפוך לצוות' : 'להפוך למנהל'}</button><button class="mini danger" data-act="udel" data-key="${esc(u.key)}">הסרה</button>`}</div>`).join('')}</div>`;
+    return;
+  }
+  m.innerHTML = `${seg}<form class="addx" id="vF" style="margin-top:14px"><input id="vn" placeholder="ספק חדש, למשל השוק" aria-label="שם ספק חדש"><button class="btn">הוספה</button></form>
+  ${S.vendors.length ? '' : '<p class="mut">הוסיפו ספק ראשון, ואז את המוצרים שלו.</p>'}
+  ${S.vendors.map((v, vi) => {
+    const ps = prodsOf(v.id); return `<details class="card" data-open="${esc(v.id)}"${S.open[v.id] ? ' open' : ''}><summary>${esc(v.name)} <span class="mut small">· ${ps.length} מוצרים${v.phone ? '' : ' · אין טלפון'}</span></summary>
+    <label for="vn_${vi}">שם</label><input id="vn_${vi}" data-col="vendors" data-id="${esc(v.id)}" data-f="name" value="${esc(v.name)}">
+    <div class="two"><div><label for="vp_${vi}">טלפון להזמנות</label><input id="vp_${vi}" type="tel" inputmode="tel" style="direction:ltr;text-align:right" placeholder="050-0000000" data-col="vendors" data-id="${esc(v.id)}" data-f="phone" value="${esc(v.phone || '')}"></div>
+    <div><label for="vv_${vi}">שליחה דרך</label><select id="vv_${vi}" data-col="vendors" data-id="${esc(v.id)}" data-f="via"><option value="whatsapp"${v.via !== 'sms' ? ' selected' : ''}>וואטסאפ</option><option value="sms"${v.via === 'sms' ? ' selected' : ''}>SMS</option></select></div></div>
+    <label for="vh_${vi}">פתיחת ההודעה</label><input id="vh_${vi}" data-col="vendors" data-id="${esc(v.id)}" data-f="msgHead" value="${esc(v.msgHead ?? CONFIG.messageHead ?? '')}">
+    <label for="vf_${vi}">סיום ההודעה <span class="mut">(לא חובה)</span></label><input id="vf_${vi}" data-col="vendors" data-id="${esc(v.id)}" data-f="msgFoot" placeholder="למשל: תודה! אפשר עד 10:00?" value="${esc(v.msgFoot || '')}">
+    <label>מוצרים</label>
+    ${ps.map((p, pi) => `<div class="prow"><input aria-label="שם מוצר" data-col="products" data-id="${esc(p.id)}" data-f="name" value="${esc(p.name)}"><input aria-label="יחידה" list="units" data-col="products" data-id="${esc(p.id)}" data-f="unit" value="${esc(p.unit || '')}"><div class="ctl"><button class="mini" data-act="pmove" data-id="${esc(p.id)}" data-d="-1" aria-label="למעלה"${pi ? '' : ' disabled'}>↑</button><button class="mini" data-act="pmove" data-id="${esc(p.id)}" data-d="1" aria-label="למטה"${pi < ps.length - 1 ? '' : ' disabled'}>↓</button><button class="mini danger" data-act="pdel" data-id="${esc(p.id)}" aria-label="מחיקת ${esc(p.name)}">×</button></div></div>`).join('') || '<p class="mut small">אין עדיין מוצרים.</p>'}
+    <form class="prow" data-form="padd" data-vid="${esc(v.id)}"><input name="n" placeholder="מוצר חדש" aria-label="שם מוצר חדש"><input name="u" list="units" placeholder="יחידה" aria-label="יחידה"><button class="btn" style="min-height:44px;padding:0 14px" aria-label="הוספת מוצר">+</button></form>
+    <details class="sec"><summary>הדבקת הרבה מוצרים בבת אחת</summary><p class="mut small">מוצר בכל שורה. יחידה אחרי פסיק: <i>עגבניות, ק"ג</i></p><textarea data-bulk="${esc(v.id)}" aria-label="מוצרים להוספה"></textarea><p><button class="btn ghost" data-act="bulk" data-vid="${esc(v.id)}">הוספת הכל</button></p></details>
+    <div class="acts"><button class="mini" data-act="vmove" data-id="${esc(v.id)}" data-d="-1"${vi ? '' : ' disabled'}>להזיז למעלה</button><button class="mini" data-act="vmove" data-id="${esc(v.id)}" data-d="1"${vi < S.vendors.length - 1 ? '' : ' disabled'}>להזיז למטה</button><button class="mini danger" data-act="vdel" data-id="${esc(v.id)}">מחיקת ספק</button></div>
+  </details>`}).join('')}
+  <datalist id="units">${UNITS.map(u => `<option value="${esc(u)}">`).join('')}</datalist>`;
+}
+function inviteLink(u) {
+  const ph = phoneId(u.phone); if (!ph) return '';
+  const txt = `היי ${u.name}! זה הקישור ל${CONFIG.title || 'הזמנות'} – הזמנות ומשמרות:\n${URL_APP}\nנכנסים עם מספר הטלפון שלך.`;
+  return `<a class="mini" href="https://wa.me/${ph}?text=${encodeURIComponent(txt)}" target="_blank" rel="noopener">שליחת קישור</a>`;
+}
+async function move(col, list, id, d) {
+  const i = list.findIndex(x => x.id === id), j = i + d; if (i < 0 || j < 0 || j >= list.length) return;
+  const a = list[i], b = list[j]; let sa = b.sort ?? j, sb = a.sort ?? i; if (sa === sb) { sa = j; sb = i }
+  const bt = writeBatch(fs); bt.update(D(col, a.id), { sort: sa }); bt.update(D(col, b.id), { sort: sb });
+  await act(() => bt.commit());
+}
+async function rekeyUser(u, newPhone) {
+  const id = phoneId(newPhone);
+  if (!id) return toast('מספר טלפון לא תקין');
+  if (id === u.key) return;
+  if ((await getDoc(D('users', id))).exists()) return toast('המספר הזה כבר שייך למישהו אחר');
+  const { key, pending, ...data } = u, b = writeBatch(fs);
+  b.set(D('users', id), { ...data, phone: id });
+  b.delete(D('users', key));
+  await act(() => b.commit(), `הטלפון של ${u.name} נשמר`);
+}
+
+/* ---------- events ---------- */
+const main = $('#main');
+main.addEventListener('click', async e => {
+  const b = e.target.closest('[data-act]'); if (!b) return;
+  const a = b.dataset.act, c = S.cart[S.vid] || {};
+  if (a === 'pick') { S.vid = b.dataset.id; S.filter = ''; render(true); scrollTo(0, 0) }
+  else if (a === 'vback') { S.vid = null; render(true); scrollTo(0, 0) }
+  else if (a === 'tick') setQty(b.dataset.pid, c[b.dataset.pid] ? 0 : 1);
+  else if (a === 'inc') setQty(b.dataset.pid, (c[b.dataset.pid] || 0) + 1);
+  else if (a === 'dec') setQty(b.dataset.pid, Math.max(0, (c[b.dataset.pid] || 0) - 1));
+  else if (a === 'xinc' || a === 'xdec') { const x = S.extra[S.vid], i = +b.dataset.i; x[i].qty += a === 'xinc' ? 1 : -1; if (x[i].qty <= 0) x.splice(i, 1); saveDraft(); paintExtras(); paintFoot() }
+  else if (a === 'delOrder') { if (!arm(b)) return; await act(() => deleteDoc(D('orders', b.dataset.id)), 'הרשימה נמחקה') }
+  else if (a === 'setup') { S.setup = true; render(true) }
+  else if (a === 'nosetup') { S.setup = false; render(true) }
+  else if (a === 'mtab') { S.mtab = b.dataset.t; render(true) }
+  else if (a === 'stab') { S.stab = b.dataset.t; render(true) }
+  else if (a === 'send') {
+    const G = lastGroups[+b.dataset.g], ph = phoneId(G.v?.phone), txt = messageText(G.v, G.list);
+    if (G.v?.via === 'sms') location.href = `sms:+${ph}?&body=${encodeURIComponent(txt)}`;
+    else window.open(`https://wa.me/${ph}?text=${encodeURIComponent(txt)}`, '_blank', 'noopener');
+    await markOrdered(G, G.v?.via || 'whatsapp', `נשלח ל${G.name} ונשמר בהיסטוריה`);
+  }
+  else if (a === 'copy') {
+    const G = lastGroups[+b.dataset.g], txt = messageText(G.v, G.list);
+    try { await navigator.clipboard.writeText(txt); toast('הועתק. אפשר להדביק בהודעה לספק.') }
+    catch { const box = $('#cb' + b.dataset.g); box.innerHTML = '<textarea class="copybox" readonly aria-label="רשימה להעתקה"></textarea>'; const ta = box.firstChild; ta.value = txt; ta.focus(); ta.select() }
+  }
+  else if (a === 'ordered') { if (!arm(b)) return; await markOrdered(lastGroups[+b.dataset.g], 'manual') }
+  else if (a === 'got') { if (!arm(b, 'להוריד?')) return; await gotLine(lastGroups[+b.dataset.g], b.dataset.k) }
+  else if (a === 'again') {
+    const s = S.sends.find(x => x.id === b.dataset.id); if (!s) return;
+    const v = vById(s.vendorId); if (!v) return toast('הספק הזה כבר לא קיים');
+    const c2 = S.cart[v.id] = {}, ex = S.extra[v.id] = [];
+    for (const L of s.lines || []) { const p = prodsOf(v.id).find(p => p.name === L.name); if (p) c2[p.id] = L.qty; else ex.push({ name: L.name, qty: L.qty }) }
+    saveDraft(); S.vid = v.id; location.hash = 'order';
+  }
+  else if (a === 'pdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('products', b.dataset.id))) }
+  else if (a === 'pmove') { const p = S.products.find(x => x.id === b.dataset.id); if (p) await move('products', prodsOf(p.vendorId), p.id, +b.dataset.d) }
+  else if (a === 'vmove') await move('vendors', S.vendors, b.dataset.id, +b.dataset.d);
+  else if (a === 'vdel') { if (!arm(b)) return; const id = b.dataset.id; await act(async () => { const bt = writeBatch(fs); for (const p of prodsOf(id)) bt.delete(D('products', p.id)); bt.delete(D('vendors', id)); await bt.commit() }, 'הספק נמחק') }
+  else if (a === 'bulk') {
+    const vid = b.dataset.vid, ta = document.querySelector(`textarea[data-bulk="${CSS.escape(vid)}"]`);
+    const rows = ta.value.split('\n').map(s => s.trim()).filter(Boolean); if (!rows.length) return;
+    ta.value = ''; let t = Date.now(); const bt = writeBatch(fs);
+    for (const r of rows.slice(0, 400)) { const [n, ...u] = r.split(','); bt.set(doc(collection(fs, 'products')), { vendorId: vid, name: n.trim(), unit: u.join(',').trim(), sort: t++ }) }
+    await act(() => bt.commit(), `נוספו ${Math.min(rows.length, 400)} מוצרים`);
+  }
+  else if (a === 'role') { const u = S.users.find(x => x.key === b.dataset.key); if (u) await act(() => updateDoc(D('users', u.key), { role: u.role === 'admin' ? 'crew' : 'admin' }), `${u.name} עכשיו ${u.role === 'admin' ? 'צוות' : 'מנהל'}`) }
+  else if (a === 'udel') { if (!arm(b)) return; const u = S.users.find(x => x.key === b.dataset.key); if (u) await act(() => deleteDoc(D('users', u.key)), `${u.name} הוסר/ה`) }
+  else if (a === 'wk') { S.week = dkey(addDays(parseKey(S.week), +b.dataset.d)); subscribeWeek(); render(true) }
+  else if (a === 'av' || a === 'avall' || a === 'avclear') {
+    const dr = S.avDraft; if (!dr) return; dr.days = dr.days || {};
+    if (a === 'av') { const d = b.dataset.d, k = b.dataset.s, cur = dr.days[d]?.[k] || ''; const nx = { '': 'y', y: 'n', n: '' }[cur]; dr.days[d] = { ...(dr.days[d] || {}), [k]: nx }; if (!nx) delete dr.days[d][k] }
+    else if (a === 'avall') { for (let d = 0; d < 7; d++) { dr.days[d] = {}; for (const sh of SHIFTS) dr.days[d][sh.k] = 'y' } }
+    else dr.days = {};
+    S.avDirty = true; render(true);
+  }
+  else if (a === 'avsave') {
+    const dr = S.avDraft; b.disabled = true;
+    const ok = await act(() => setDoc(D('avail', S.week, 'people', S.me.id), { userId: S.me.id, name: S.me.name, week: S.week, days: dr.days || {}, note: (dr.note || '').trim(), updated: Date.now() }), 'הזמינות נשלחה');
+    if (ok) { S.avDirty = false; render(true) } else b.disabled = false;
+  }
+  else if (a === 'assign') {
+    const d = b.dataset.d, k = b.dataset.s, id = b.dataset.id, u = S.users.find(x => x.id === id);
+    const cur = S.plan?.days?.[d]?.[k] || [], next = cur.some(p => p.id === id) ? cur.filter(p => p.id !== id) : [...cur, { id, name: u?.name || '' }];
+    b.classList.toggle('on');
+    await act(() => setDoc(D('plans', S.week), { week: S.week, days: { [d]: { [k]: next } }, updated: Date.now() }, { merge: true }));
+  }
+  else if (a === 'publish') { await act(() => setDoc(D('plans', S.week), { week: S.week, published: true, publishedAt: Date.now() }, { merge: true }), 'הסידור פורסם לצוות') }
+  else if (a === 'sendgroup') {
+    const rows = planText(S.plan); if (!rows.length) return toast('עוד לא שובץ אף אחד');
+    window.open(`https://wa.me/?text=${encodeURIComponent(`סידור משמרות לשבוע ${weekLabel(S.week)}:\n${rows.join('\n')}`)}`, '_blank', 'noopener');
+    if (!S.plan?.published) await act(() => setDoc(D('plans', S.week), { week: S.week, published: true, publishedAt: Date.now() }, { merge: true }));
+  }
+});
+main.addEventListener('submit', async e => {
+  e.preventDefault(); const f = e.target;
+  if (f.id === 'loginF') {
+    const ph = phoneId($('#lc').value), err = $('#lerr'); if (!ph) return;
+    const btn = f.querySelector('button'); btn.disabled = true; err.textContent = '';
+    try {
+      const u = await getDoc(D('users', ph));
+      if (!u.exists()) { err.textContent = 'המספר הזה לא רשום. בקשו ממנהל להוסיף אתכם.'; btn.disabled = false; return }
+      await setDoc(D('sessions', uid), { phone: ph, at: Date.now() });
+      document.activeElement?.blur(); setMe(ph, u.data());
+    } catch (e2) { console.error(e2); err.textContent = errMsg(e2); btn.disabled = false }
+  }
+  else if (f.id === 'setupF') {
+    const name = $('#sn').value.trim(), ph = phoneId($('#sp').value); if (!name || !ph) return;
+    const now = Date.now(), b = writeBatch(fs);
+    b.set(D('users', ph), { id: rid(), name, phone: ph, role: 'admin', created: now });
+    b.set(D('sessions', uid), { phone: ph, at: now });
+    b.set(D('meta', 'setup'), { phone: ph, at: now });
+    try { await b.commit(); S.setup = false; document.activeElement?.blur(); const u = await getDoc(D('users', ph)); setMe(ph, u.data()); toast('ברוכים הבאים! הוסיפו את הצוות בניהול → צוות') }
+    catch (e2) { console.error(e2); toast(e2.code === 'permission-denied' ? 'האפליקציה כבר הוגדרה. בקשו ממנהל להוסיף אתכם.' : errMsg(e2)) }
+  }
+  else if (f.id === 'xF') {
+    const n = $('#xn').value.trim(); if (!n) return;
+    const q = parseFloat($('#xq').value.replace(',', '.')) || 1;
+    (S.extra[S.vid] || (S.extra[S.vid] = [])).push({ name: n, qty: q }); saveDraft();
+    $('#xn').value = ''; $('#xq').value = '1'; paintExtras(); paintFoot(); $('#xn').focus();
+  }
+  else if (f.id === 'vF') {
+    const n = $('#vn').value.trim(); if (!n) return; $('#vn').value = '';
+    const ref = doc(collection(fs, 'vendors')); S.open[ref.id] = true;
+    await act(() => setDoc(ref, { name: n, phone: '', via: 'whatsapp', msgHead: CONFIG.messageHead || '', msgFoot: '', sort: Date.now() }), 'הספק נוסף');
+  }
+  else if (f.dataset.form === 'padd') {
+    const n = f.n.value.trim(); if (!n) return; const u = f.u.value.trim(); f.n.value = ''; f.n.focus();
+    await act(() => setDoc(doc(collection(fs, 'products')), { vendorId: f.dataset.vid, name: n, unit: u, sort: Date.now() }));
+  }
+  else if (f.id === 'uF') {
+    const name = $('#un').value.trim(), ph = phoneId($('#up').value); if (!name || !ph) return;
+    const btn = f.querySelector('button'); btn.disabled = true;
+    try { if ((await getDoc(D('users', ph))).exists()) { btn.disabled = false; return toast('המספר הזה כבר רשום') } } catch { }
+    await act(async () => {
+      await setDoc(D('users', ph), { id: rid(), name, phone: ph, role: $('#ur').value, created: Date.now() });
+      document.activeElement?.blur(); f.reset();
+    }, `${name} נוסף/ה. שלחו קישור בוואטסאפ.`);
+    btn.disabled = false; render(true);
+  }
+});
+main.addEventListener('input', e => {
+  const t = e.target;
+  if (t.id === 'flt') { S.filter = t.value; applyFilter() }
+  else if (t.id === 'note' && S.vid) { S.note[S.vid] = t.value; saveDraft() }
+  else if (t.id === 'avn' && S.avDraft) { S.avDraft.note = t.value; if (!S.avDirty) { S.avDirty = true; const sb = main.querySelector('[data-act=avsave]'); if (sb) { sb.disabled = false; sb.textContent = 'שליחת זמינות' } } }
+});
+main.addEventListener('change', async e => {
+  const t = e.target;
+  if (t.id === 'hv') { S.hv = t.value; render(true); return }
+  if (t.dataset.uphone) { const u = S.users.find(x => x.key === t.dataset.uphone); if (u) { t.blur(); await rekeyUser(u, t.value) } return }
+  if (!t.dataset.col) return;
+  const v = t.value.trim(); if (t.dataset.f === 'name' && !v) { render(true); return }
+  await act(() => updateDoc(D(t.dataset.col, t.dataset.id), { [t.dataset.f]: v }), 'נשמר');
+});
+main.addEventListener('toggle', e => { const d = e.target; if (d.dataset?.open) S.open[d.dataset.open] = d.open }, true);
+$('#sendBtn').addEventListener('click', sendList);
+$('#clearBtn').addEventListener('click', e => { if (!arm(e.currentTarget)) return; delete S.cart[S.vid]; delete S.extra[S.vid]; delete S.note[S.vid]; saveDraft(); render(true) });
+$('#me').addEventListener('click', e => { if (arm(e.currentTarget, 'לחצו שוב ליציאה')) logout() });
+
+function route() { const h = location.hash.slice(1); S.view = ['order', 'totals', 'shifts', 'history', 'manage'].includes(h) ? h : 'order'; render(true); scrollTo(0, 0) }
+addEventListener('hashchange', route);
+route();
