@@ -133,7 +133,8 @@ function subscribe() {
   unsubs.push(live(query(collection(fs, 'vendors'), orderBy('sort')), 'vendors'));
   unsubs.push(live(query(collection(fs, 'products'), orderBy('sort')), 'products'));
   if (isAdmin()) {
-    unsubs.push(live(query(collection(fs, 'orders'), where('status', '==', 'open')), 'orders'));
+    unsubs.push(onSnapshot(query(collection(fs, 'orders'), where('status', '==', 'open')), s => { S.orders = s.docs.map(d => ({ id: d.id, ...d.data() })); banner(''); render(); alertNew(s) }, fail));
+    startAlerts();
     unsubs.push(live(query(collection(fs, 'sends'), orderBy('at', 'desc'), limit(300)), 'sends'));
     unsubs.push(onSnapshot(query(collection(fs, 'users'), where('hidden', '==', false)), s => { S.users = s.docs.map(d => ({ key: d.id, ...d.data() })).sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name, 'he') : a.role === 'admin' ? -1 : 1)); render() }, fail));
   } else {
@@ -155,8 +156,72 @@ function subscribeWeek() {
 async function logout(msg) {
   stopAll();
   try { if (uid) await deleteDoc(D('sessions', uid)) } catch { }
+  setBadge(0);
   Object.assign(S, { me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
   location.hash = ''; render(true); if (msg) toast(msg);
+}
+
+/* ---------- new-order alerts (admins) ---------- */
+// While the app is open (or still running in the background), managers hear about every new list from the crew:
+// a toast on screen, a phone notification when the app isn't in view (once they allow it), and the open-list count
+// on the home-screen icon where the phone supports it. Nothing is sent when the app is fully closed: that needs a server.
+const canNotify = () => 'Notification' in window && window.isSecureContext;
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let known = null, swReg = null;
+function startAlerts() {
+  known = null;
+  if ('serviceWorker' in navigator && !swReg) navigator.serviceWorker.register('sw.js').then(r => { swReg = r }).catch(e => console.error(e));
+}
+// Lists are "new" by id, not by the time on the sender's phone (phone clocks can be off).
+// A list that comes back after an undo is already known, so it doesn't alert twice.
+function alertNew(snap) {
+  setBadge(openOrders().length);
+  const ids = snap.docs.map(d => d.id), notMine = o => o.userId !== S.me?.id;
+  if (!known) {
+    const prev = ls.get('po.seenIds', null);
+    known = new Set(ids); ls.set('po.seenIds', ids);
+    if (Array.isArray(prev)) { const n = snap.docs.filter(d => !prev.includes(d.id) && notMine(d.data())).length; if (n) toast(`${plural(n, 'רשימה חדשה אחת', 'רשימות חדשות')} מאז הביקור הקודם`) }
+    return;
+  }
+  const fresh = snap.docChanges().filter(c => c.type === 'added' && !known.has(c.doc.id) && !c.doc.metadata.hasPendingWrites).map(c => c.doc.data()).filter(notMine);
+  ids.forEach(i => known.add(i)); ls.set('po.seenIds', ids);
+  if (!fresh.length) return;
+  const title = fresh.length === 1 ? `רשימה חדשה ל${fresh[0].vendorName || 'ספק'}` : `${fresh.length} רשימות חדשות`;
+  const body = fresh.length === 1 ? `${fresh[0].who || 'מישהו מהצוות'}: ${plainItems(fresh[0].items)}` : fresh.map(o => `${o.who || ''} · ${o.vendorName || ''}`).join('\n');
+  const undoShowing = toastEl.classList.contains('show') && toastEl.querySelector('button');  // don't hide someone's undo
+  if (document.visibilityState === 'visible') { if (!undoShowing) toast(fresh.length === 1 ? `${fresh[0].who || 'מישהו'} שלח/ה רשימה ל${fresh[0].vendorName || 'ספק'}` : title) }
+  else notify(title, body);
+}
+const plainItems = items => (items || []).map(i => `${i.name} ${fmt(+i.qty || 0)}`).join(', ');
+async function notify(title, body) {
+  if (!canNotify() || Notification.permission !== 'granted') return;
+  const opts = { body, tag: 'new-order', renotify: true, icon: 'icon-192.png', lang: 'he', dir: 'rtl', data: { url: URL_APP + '#totals' } };
+  try {
+    const r = swReg || ('serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : null);
+    if (r) return await r.showNotification(title, opts);
+    const n = new Notification(title, opts); n.onclick = () => { focus(); location.hash = '#totals'; n.close() };
+  } catch (e) { console.error(e) }
+}
+function setBadge(n) {
+  try { if (!isAdmin() || !n) navigator.clearAppBadge?.()?.catch(() => { }); else navigator.setAppBadge?.(n)?.catch(() => { }) } catch { }
+}
+async function askNotify(btn) {
+  btn.disabled = true;
+  try { await Notification.requestPermission() } catch (e) { console.error(e) }
+  render(true);
+  if (Notification.permission === 'granted') { toast('התראות הופעלו בטלפון הזה'); notify('ההתראות עובדות', 'כך תיראה התראה על רשימה חדשה מהצוות.') }
+  else if (Notification.permission === 'denied') toast('ההתראות נחסמו. אפשר להפעיל אותן בהגדרות הדפדפן.');
+}
+// The line on the "to order" page that offers alerts on this device, or says what's needed first.
+function notifyCard() {
+  if (canNotify()) {
+    if (Notification.permission === 'granted') return '';
+    if (Notification.permission === 'denied') return '<p class="mut small">ההתראות חסומות בטלפון הזה. אפשר להפעיל אותן מחדש בהגדרות האתר בדפדפן.</p>';
+    return `<div class="card ncard"><div><b>התראה על כל רשימה חדשה</b><p class="mut small">כשמישהו מהצוות שולח רשימה, הטלפון יודיע לך, גם כשהאפליקציה ברקע.</p></div><button class="btn" data-act="notify">הפעלת התראות</button></div>`;
+  }
+  if (isIOS() && !standalone()) return `<div class="card ncard"><div><b>התראות באייפון</b><p class="mut small">כדי לקבל התראה על רשימות חדשות, פתחו את האתר בספארי, שיתוף ← "הוספה למסך הבית", והיכנסו מהאייקון.</p></div></div>`;
+  return '';
 }
 
 /* ---------- render ---------- */
@@ -315,6 +380,7 @@ function dupOk(G) {
 function renderTotals(m) {
   const gs = lastGroups = groups();
   m.innerHTML = `<h2>להזמנה</h2><p class="mut">כל הרשימות הפתוחות, מחוברות לפי ספק. אחרי שליחה הן יורדות מכאן ונשמרות בהיסטוריה.</p>
+  ${notifyCard()}
   ${gs.length ? gs.map((G, gi) => {
     const ppl = [...new Set(G.orders.map(o => o.who))], ph = phoneId(G.v?.phone), via = G.v?.via || 'whatsapp';
     const rec = recentSends(G), last = vendorSends(G)[0];
@@ -498,6 +564,7 @@ main.addEventListener('click', async e => {
   else if (a === 'kp') { const i = $('#lc'), k = b.dataset.k; if (k === 'del') i.value = i.value.slice(0, -1); else if (i.value.length < 6) i.value += k; $('#lerr').textContent = '' }
   else if (a === 'setup') { S.setup = true; render(true) }
   else if (a === 'nosetup') { S.setup = false; render(true) }
+  else if (a === 'notify') await askNotify(b);
   else if (a === 'mtab') { S.mtab = b.dataset.t; render(true) }
   else if (a === 'stab') { S.stab = b.dataset.t; render(true) }
   else if (a === 'send') {

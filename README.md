@@ -25,6 +25,17 @@ Codes a manager sets are temporary: on first login the person must choose their 
 
 Managers see a warning on a vendor's card, and must confirm before sending, if someone else already ordered from that vendor in the last 12 hours.
 
+## Alerts for managers
+
+When someone from the crew sends a list, managers hear about it while the app is open or still running in the background: a message on screen, a phone notification when the app isn't in view, and the number of open lists on the home-screen icon (where the phone supports it). Each manager turns notifications on once per phone, from the button on the "להזמנה" page. On iPhone this needs iOS 16.4 or later and the app added to the home screen. Reopening the app also says how many lists came in since the last visit. `sw.js` only shows notifications and caches nothing.
+
+These alerts don't reach a phone where the app is fully closed; that needs a server to send them (for example a Firebase Cloud Function with Firebase Cloud Messaging).
+
+| File | What it is |
+|---|---|
+| `sw.js` | Service worker that shows the notifications and opens the app when one is tapped |
+| `manifest.webmanifest`, `icon-192.png`, `icon-512.png` | Lets the app be added to the home screen with an icon |
+
 ## Local testing
 
 ```sh
