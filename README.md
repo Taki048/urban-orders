@@ -29,7 +29,13 @@ Managers see a warning on a vendor's card, and must confirm before sending, if s
 
 When someone from the crew sends a list, managers hear about it while the app is open or still running in the background: a message on screen, a phone notification when the app isn't in view, and the number of open lists on the home-screen icon (where the phone supports it). Each manager turns notifications on once per phone, from the button on the "להזמנה" page. On iPhone this needs iOS 16.4 or later and the app added to the home screen. Reopening the app also says how many lists came in since the last visit. `sw.js` only shows notifications and caches nothing.
 
-These alerts don't reach a phone where the app is fully closed; that needs a server to send them (for example a Firebase Cloud Function with Firebase Cloud Messaging).
+For phones where the app is fully closed, alerts go through [ntfy](https://ntfy.sh), a free notification app with no account:
+
+1. Deploy the rules once after merging (they add `settings`): `npx firebase-tools deploy --only firestore:rules`
+2. A manager opens "להזמנה" and taps "יצירת ערוץ התראות". This makes a long random channel name and saves it in Firestore (`settings/alerts`), where only signed-in team members can read it.
+3. Each manager installs ntfy ([Android](https://play.google.com/store/apps/details?id=io.heckel.ntfy), [iPhone](https://apps.apple.com/app/ntfy/id1625396347)), taps +, and pastes the channel name. "שליחת התראת בדיקה" checks it works.
+
+From then on, the phone that sends a list also posts it to that channel (who sent it, the vendor and the items); tapping the alert opens "להזמנה". Anyone who knows the channel name can read these alerts, and ntfy.sh keeps them for about 12 hours, so keep the name among managers. "ערוץ חדש" replaces it, and everyone subscribes again. Once a channel exists, the app stops showing its own background notifications so phones don't get each alert twice. To use your own ntfy server, set `ntfyServer` in `config.js`.
 
 | File | What it is |
 |---|---|
