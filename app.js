@@ -163,7 +163,7 @@ async function logout(msg) {
 function banner(t) { $('#banner').innerHTML = t ? `<div class="banner">${esc(t)}</div>` : '' }
 function focusedInput() { const a = document.activeElement; return a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && $('#main').contains(a) }
 function render(force) {
-  if (!force && focusedInput()) { S.pending = true; return }
+  if (!force && focusedInput()) { S.pending = true; if (S.state === 'ready' && isAdmin() && S.view === 'manage' && S.mtab === 'vendors') paintProducts(); return }
   S.pending = false;
   const m = $('#main'), nav = $('#nav'), me = $('#me');
   setFoot(false);
@@ -427,6 +427,17 @@ function buildView() {
 }
 
 /* ---------- manage (admin) ---------- */
+const prodSum = (v, ps) => `· ${ps.length} מוצרים${v.phone ? '' : ' · אין טלפון'}`;
+const prodRows = ps => ps.map((p, pi) => `<div class="prow"><input aria-label="שם מוצר" data-col="products" data-id="${esc(p.id)}" data-f="name" value="${esc(p.name)}"><input aria-label="יחידה" list="units" data-col="products" data-id="${esc(p.id)}" data-f="unit" value="${esc(p.unit || '')}"><div class="ctl"><button class="mini" data-act="pmove" data-id="${esc(p.id)}" data-d="-1" aria-label="למעלה"${pi ? '' : ' disabled'}>↑</button><button class="mini" data-act="pmove" data-id="${esc(p.id)}" data-d="1" aria-label="למטה"${pi < ps.length - 1 ? '' : ' disabled'}>↓</button><button class="mini danger" data-act="pdel" data-id="${esc(p.id)}" aria-label="מחיקת ${esc(p.name)}">×</button></div></div>`).join('') || '<p class="mut small">אין עדיין מוצרים.</p>';
+// Refresh just the product lists while someone types in the "new product" box, so each added product shows up at once
+function paintProducts() {
+  for (const el of document.querySelectorAll('[data-plist]')) {
+    if (el.contains(document.activeElement)) continue;
+    const v = vById(el.dataset.plist); if (!v) continue;
+    const ps = prodsOf(v.id); el.innerHTML = prodRows(ps);
+    const sum = document.querySelector(`[data-psum="${CSS.escape(v.id)}"]`); if (sum) sum.textContent = prodSum(v, ps);
+  }
+}
 function renderManage(m) {
   const tab = S.mtab;
   const seg = `<div class="seg" role="group" aria-label="ניהול"><button data-act="mtab" data-t="vendors" aria-pressed="${tab === 'vendors'}">ספקים ומוצרים</button><button data-act="mtab" data-t="team" aria-pressed="${tab === 'team'}">צוות</button></div>`;
@@ -446,14 +457,14 @@ function renderManage(m) {
   m.innerHTML = `${seg}<form class="addx" id="vF" style="margin-top:14px"><input id="vn" placeholder="ספק חדש, למשל השוק" aria-label="שם ספק חדש"><button class="btn">הוספה</button></form>
   ${S.vendors.length ? '' : '<p class="mut">הוסיפו ספק ראשון, ואז את המוצרים שלו.</p>'}
   ${S.vendors.map((v, vi) => {
-    const ps = prodsOf(v.id); return `<details class="card" data-open="${esc(v.id)}"${S.open[v.id] ? ' open' : ''}><summary>${esc(v.name)} <span class="mut small">· ${ps.length} מוצרים${v.phone ? '' : ' · אין טלפון'}</span></summary>
+    const ps = prodsOf(v.id); return `<details class="card" data-open="${esc(v.id)}"${S.open[v.id] ? ' open' : ''}><summary>${esc(v.name)} <span class="mut small" data-psum="${esc(v.id)}">${prodSum(v, ps)}</span></summary>
     <label for="vn_${vi}">שם</label><input id="vn_${vi}" data-col="vendors" data-id="${esc(v.id)}" data-f="name" value="${esc(v.name)}">
     <div class="two"><div><label for="vp_${vi}">טלפון להזמנות</label><input id="vp_${vi}" type="tel" inputmode="tel" style="direction:ltr;text-align:right" placeholder="050-0000000" data-col="vendors" data-id="${esc(v.id)}" data-f="phone" value="${esc(v.phone || '')}"></div>
     <div><label for="vv_${vi}">שליחה דרך</label><select id="vv_${vi}" data-col="vendors" data-id="${esc(v.id)}" data-f="via"><option value="whatsapp"${v.via !== 'sms' ? ' selected' : ''}>וואטסאפ</option><option value="sms"${v.via === 'sms' ? ' selected' : ''}>SMS</option></select></div></div>
     <label for="vh_${vi}">פתיחת ההודעה</label><input id="vh_${vi}" data-col="vendors" data-id="${esc(v.id)}" data-f="msgHead" value="${esc(v.msgHead ?? CONFIG.messageHead ?? '')}">
     <label for="vf_${vi}">סיום ההודעה <span class="mut">(לא חובה)</span></label><input id="vf_${vi}" data-col="vendors" data-id="${esc(v.id)}" data-f="msgFoot" placeholder="למשל: תודה! אפשר עד 10:00?" value="${esc(v.msgFoot || '')}">
     <label>מוצרים</label>
-    ${ps.map((p, pi) => `<div class="prow"><input aria-label="שם מוצר" data-col="products" data-id="${esc(p.id)}" data-f="name" value="${esc(p.name)}"><input aria-label="יחידה" list="units" data-col="products" data-id="${esc(p.id)}" data-f="unit" value="${esc(p.unit || '')}"><div class="ctl"><button class="mini" data-act="pmove" data-id="${esc(p.id)}" data-d="-1" aria-label="למעלה"${pi ? '' : ' disabled'}>↑</button><button class="mini" data-act="pmove" data-id="${esc(p.id)}" data-d="1" aria-label="למטה"${pi < ps.length - 1 ? '' : ' disabled'}>↓</button><button class="mini danger" data-act="pdel" data-id="${esc(p.id)}" aria-label="מחיקת ${esc(p.name)}">×</button></div></div>`).join('') || '<p class="mut small">אין עדיין מוצרים.</p>'}
+    <div data-plist="${esc(v.id)}">${prodRows(ps)}</div>
     <form class="prow" data-form="padd" data-vid="${esc(v.id)}"><input name="n" placeholder="מוצר חדש" aria-label="שם מוצר חדש"><input name="u" list="units" placeholder="יחידה" aria-label="יחידה"><button class="btn" style="min-height:44px;padding:0 14px" aria-label="הוספת מוצר">+</button></form>
     <details class="sec"><summary>הדבקת הרבה מוצרים בבת אחת</summary><p class="mut small">מוצר בכל שורה. יחידה אחרי פסיק: <i>עגבניות, ק"ג</i></p><textarea data-bulk="${esc(v.id)}" aria-label="מוצרים להוספה"></textarea><p><button class="btn ghost" data-act="bulk" data-vid="${esc(v.id)}">הוספת הכל</button></p></details>
     <div class="acts"><button class="mini" data-act="vmove" data-id="${esc(v.id)}" data-d="-1"${vi ? '' : ' disabled'}>להזיז למעלה</button><button class="mini" data-act="vmove" data-id="${esc(v.id)}" data-d="1"${vi < S.vendors.length - 1 ? '' : ' disabled'}>להזיז למטה</button><button class="mini danger" data-act="vdel" data-id="${esc(v.id)}">מחיקת ספק</button></div>
@@ -592,7 +603,7 @@ main.addEventListener('submit', async e => {
     $('#xn').value = ''; $('#xq').value = '1'; paintExtras(); paintFoot(); $('#xn').focus();
   }
   else if (f.id === 'vF') {
-    const n = $('#vn').value.trim(); if (!n) return; $('#vn').value = '';
+    const n = $('#vn').value.trim(); if (!n) return; $('#vn').value = ''; document.activeElement?.blur();
     const ref = doc(collection(fs, 'vendors')); S.open[ref.id] = true;
     await act(() => setDoc(ref, { name: n, phone: '', via: 'whatsapp', msgHead: CONFIG.messageHead || '', msgFoot: '', sort: Date.now() }), 'הספק נוסף');
   }
