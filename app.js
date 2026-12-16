@@ -53,7 +53,7 @@ const S = {
   vendors: [], products: [], orders: [], users: [], sends: [],
   vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}),
   filter: '', open: {}, pending: false, setup: false, err: '', hv: '',
-  week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
+  ntfy: '', ntfyOk: true, week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
 };
 const isAdmin = () => S.me?.role === 'admin';
 const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note) };
@@ -131,9 +131,12 @@ function subscribe() {
   const ph = S.me.pin;
   unsubs.push(onSnapshot(D('users', ph), s => { if (!s.exists()) return logout('הגישה שלך הוסרה. דברו עם מנהל.'); setMe(ph, s.data(), false) }, fail));
   unsubs.push(live(query(collection(fs, 'vendors'), orderBy('sort')), 'vendors'));
+  // The ntfy channel for alerts on closed phones. Its own error handler: if the rules aren't deployed yet, only alerts are off.
+  unsubs.push(onSnapshot(D('settings', 'alerts'), s => { S.ntfy = s.exists() ? String(s.data().ntfy || '') : ''; S.ntfyOk = true; render() }, e => { console.error(e); S.ntfy = ''; S.ntfyOk = false; render() }));
   unsubs.push(live(query(collection(fs, 'products'), orderBy('sort')), 'products'));
   if (isAdmin()) {
-    unsubs.push(live(query(collection(fs, 'orders'), where('status', '==', 'open')), 'orders'));
+    unsubs.push(onSnapshot(query(collection(fs, 'orders'), where('status', '==', 'open')), s => { S.orders = s.docs.map(d => ({ id: d.id, ...d.data() })); banner(''); render(); alertNew(s) }, fail));
+    startAlerts();
     unsubs.push(live(query(collection(fs, 'sends'), orderBy('at', 'desc'), limit(300)), 'sends'));
     unsubs.push(onSnapshot(query(collection(fs, 'users'), where('hidden', '==', false)), s => { S.users = s.docs.map(d => ({ key: d.id, ...d.data() })).sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name, 'he') : a.role === 'admin' ? -1 : 1)); render() }, fail));
   } else {
@@ -155,8 +158,102 @@ function subscribeWeek() {
 async function logout(msg) {
   stopAll();
   try { if (uid) await deleteDoc(D('sessions', uid)) } catch { }
-  Object.assign(S, { me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
+  setBadge(0);
+  Object.assign(S, { ntfy: '', me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
   location.hash = ''; render(true); if (msg) toast(msg);
+}
+
+/* ---------- new-order alerts (admins) ---------- */
+// While the app is open (or still running in the background), managers hear about every new list from the crew:
+// a toast on screen, a phone notification when the app isn't in view (once they allow it), and the open-list count
+// on the home-screen icon where the phone supports it. Nothing is sent when the app is fully closed: that needs a server.
+const canNotify = () => 'Notification' in window && window.isSecureContext;
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let known = null, swReg = null;
+function startAlerts() {
+  known = null;
+  if ('serviceWorker' in navigator && !swReg) navigator.serviceWorker.register('sw.js').then(r => { swReg = r }).catch(e => console.error(e));
+}
+// Lists are "new" by id, not by the time on the sender's phone (phone clocks can be off).
+// A list that comes back after an undo is already known, so it doesn't alert twice.
+function alertNew(snap) {
+  setBadge(openOrders().length);
+  const ids = snap.docs.map(d => d.id), notMine = o => o.userId !== S.me?.id;
+  if (!known) {
+    const prev = ls.get('po.seenIds', null);
+    known = new Set(ids); ls.set('po.seenIds', ids);
+    if (Array.isArray(prev)) { const n = snap.docs.filter(d => !prev.includes(d.id) && notMine(d.data())).length; if (n) toast(`${plural(n, 'רשימה חדשה אחת', 'רשימות חדשות')} מאז הביקור הקודם`) }
+    return;
+  }
+  const fresh = snap.docChanges().filter(c => c.type === 'added' && !known.has(c.doc.id) && !c.doc.metadata.hasPendingWrites).map(c => c.doc.data()).filter(notMine);
+  ids.forEach(i => known.add(i)); ls.set('po.seenIds', ids);
+  if (!fresh.length) return;
+  const title = fresh.length === 1 ? `רשימה חדשה ל${fresh[0].vendorName || 'ספק'}` : `${fresh.length} רשימות חדשות`;
+  const body = fresh.length === 1 ? `${fresh[0].who || 'מישהו מהצוות'}: ${plainItems(fresh[0].items)}` : fresh.map(o => `${o.who || ''} · ${o.vendorName || ''}`).join('\n');
+  const undoShowing = toastEl.classList.contains('show') && toastEl.querySelector('button');  // don't hide someone's undo
+  if (document.visibilityState === 'visible') { if (!undoShowing) toast(fresh.length === 1 ? `${fresh[0].who || 'מישהו'} שלח/ה רשימה ל${fresh[0].vendorName || 'ספק'}` : title) }
+  else if (!S.ntfy) notify(title, body);  // with an ntfy channel, ntfy already alerts the phone
+}
+const plainItems = items => (items || []).map(i => `${i.name} ${fmt(+i.qty || 0)}`).join(', ');
+async function notify(title, body) {
+  if (!canNotify() || Notification.permission !== 'granted') return;
+  const opts = { body, tag: 'new-order', renotify: true, icon: 'icon-192.png', lang: 'he', dir: 'rtl', data: { url: URL_APP + '#totals' } };
+  try {
+    const r = swReg || ('serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : null);
+    if (r) return await r.showNotification(title, opts);
+    const n = new Notification(title, opts); n.onclick = () => { focus(); location.hash = '#totals'; n.close() };
+  } catch (e) { console.error(e) }
+}
+function setBadge(n) {
+  try { if (!isAdmin() || !n) navigator.clearAppBadge?.()?.catch(() => { }); else navigator.setAppBadge?.(n)?.catch(() => { }) } catch { }
+}
+async function askNotify(btn) {
+  btn.disabled = true;
+  try { await Notification.requestPermission() } catch (e) { console.error(e) }
+  render(true);
+  if (Notification.permission === 'granted') { toast('התראות הופעלו בטלפון הזה'); notify('ההתראות עובדות', 'כך תיראה התראה על רשימה חדשה מהצוות.') }
+  else if (Notification.permission === 'denied') toast('ההתראות נחסמו. אפשר להפעיל אותן בהגדרות הדפדפן.');
+}
+// The line on the "to order" page that offers alerts on this device, or says what's needed first.
+function notifyCard() {
+  if (S.ntfy) return '';
+  if (canNotify()) {
+    if (Notification.permission === 'granted') return '';
+    if (Notification.permission === 'denied') return '<p class="mut small">ההתראות חסומות בטלפון הזה. אפשר להפעיל אותן מחדש בהגדרות האתר בדפדפן.</p>';
+    return `<div class="card ncard"><div><b>התראה על כל רשימה חדשה</b><p class="mut small">כשמישהו מהצוות שולח רשימה, הטלפון יודיע לך, גם כשהאפליקציה ברקע.</p></div><button class="btn" data-act="notify">הפעלת התראות</button></div>`;
+  }
+  if (isIOS() && !standalone()) return `<div class="card ncard"><div><b>התראות באייפון</b><p class="mut small">כדי לקבל התראה על רשימות חדשות, פתחו את האתר בספארי, שיתוף ← "הוספה למסך הבית", והיכנסו מהאייקון.</p></div></div>`;
+  return '';
+}
+
+/* ---------- ntfy: alerts on a closed phone ---------- */
+// The phone that sends a list posts it to an ntfy channel (https://ntfy.sh, free, no account). Managers install the
+// ntfy app and subscribe to that channel. The channel name is kept in Firestore (settings/alerts), readable only by
+// signed-in team members, and anyone who knows it can read the alerts, so it is long and random. A manager can replace it.
+const NTFY = (CONFIG.ntfyServer || 'https://ntfy.sh').replace(/\/$/, '');
+const NTFY_APPS = { android: 'https://play.google.com/store/apps/details?id=io.heckel.ntfy', ios: 'https://apps.apple.com/app/ntfy/id1625396347' };
+function pushNtfy(title, message) {
+  if (!S.ntfy) return Promise.resolve(false);
+  // JSON to the server root; a plain string body keeps it a simple request (no CORS preflight). Never blocks the order.
+  return fetch(NTFY + '/', { method: 'POST', keepalive: true, body: JSON.stringify({ topic: S.ntfy, title, message: message.slice(0, 3000), tags: ['shopping_cart'], click: URL_APP + '#totals' }) })
+    .then(r => r.ok, e => { console.error(e); return false });
+}
+const newTopic = () => 'urban-' + rid() + rid();
+function ntfyCard() {
+  if (!S.ntfyOk) return '<p class="mut small">התראות לטלפון סגור (ntfy) עוד לא פעילות: צריך לעדכן את חוקי Firestore. הפרטים ב-README.</p>';
+  if (!S.ntfy) return `<div class="card ncard"><div><b>התראות גם כשהאפליקציה סגורה</b><p class="mut small">דרך אפליקציית ntfy, חינם ובלי חשבון. יוצרים ערוץ פעם אחת, וכל מנהל נרשם אליו בטלפון שלו.</p></div><button class="btn" data-act="ntfyNew">יצירת ערוץ התראות</button></div>`;
+  return `<details class="sec ntfy" data-open="ntfy"${S.open.ntfy ? ' open' : ''}><summary>התראות כשהאפליקציה סגורה (ntfy)</summary>
+  <ol class="small"><li>מתקינים את ntfy: <a href="${NTFY_APPS.android}" target="_blank" rel="noopener">אנדרואיד</a> · <a href="${NTFY_APPS.ios}" target="_blank" rel="noopener">אייפון</a></li>
+  <li>באפליקציה לוחצים + ומדביקים את שם הערוץ:</li></ol>
+  <p><code class="topic">${esc(S.ntfy)}</code></p>
+  <div class="acts"><button class="mini" data-act="ntfyCopy">העתקת שם הערוץ</button><button class="mini" data-act="ntfyTest">שליחת התראת בדיקה</button><button class="mini danger" data-act="ntfyNew">ערוץ חדש</button></div>
+  <p class="mut small">מי שיודע את שם הערוץ יכול לקרוא את ההתראות, אז לא משתפים אותו מחוץ למנהלים. "ערוץ חדש" מנתק את כל מי שנרשם, וכל מנהל צריך להירשם מחדש.</p></details>`;
+}
+async function ntfyNew(b) {
+  if (S.ntfy && !arm(b, 'כולם יצטרכו להירשם מחדש')) return;
+  const t = newTopic(); S.open.ntfy = true;
+  await act(() => setDoc(D('settings', 'alerts'), { ntfy: t, by: S.me.name, at: Date.now() }), 'הערוץ נוצר. עכשיו נרשמים אליו באפליקציית ntfy');
 }
 
 /* ---------- render ---------- */
@@ -271,6 +368,7 @@ async function sendList() {
   const b = $('#sendBtn'); b.disabled = true; b.textContent = 'שולח…';
   try {
     await setDoc(doc(collection(fs, 'orders')), { userId: S.me.id, who: S.me.name, vendorId: v.id, vendorName: v.name, items, note: (S.note[v.id] || '').trim(), status: 'open', created: Date.now() });
+    pushNtfy(`רשימה חדשה ל${v.name}`, `${S.me.name}: ${plainItems(items)}` + ((S.note[v.id] || '').trim() ? `\n${(S.note[v.id] || '').trim()}` : ''));
     delete S.cart[v.id]; delete S.extra[v.id]; delete S.note[v.id]; saveDraft();
     S.vid = null; S.filter = ''; render(true); scrollTo(0, 0); toast(`נשלח: ${plural(items.length, 'פריט אחד', 'פריטים')} ל${v.name}`);
   } catch (e) { console.error(e); toast(errMsg(e)); paintFoot() }
@@ -315,6 +413,8 @@ function dupOk(G) {
 function renderTotals(m) {
   const gs = lastGroups = groups();
   m.innerHTML = `<h2>להזמנה</h2><p class="mut">כל הרשימות הפתוחות, מחוברות לפי ספק. אחרי שליחה הן יורדות מכאן ונשמרות בהיסטוריה.</p>
+  ${notifyCard()}
+  ${ntfyCard()}
   ${gs.length ? gs.map((G, gi) => {
     const ppl = [...new Set(G.orders.map(o => o.who))], ph = phoneId(G.v?.phone), via = G.v?.via || 'whatsapp';
     const rec = recentSends(G), last = vendorSends(G)[0];
@@ -498,6 +598,10 @@ main.addEventListener('click', async e => {
   else if (a === 'kp') { const i = $('#lc'), k = b.dataset.k; if (k === 'del') i.value = i.value.slice(0, -1); else if (i.value.length < 6) i.value += k; $('#lerr').textContent = '' }
   else if (a === 'setup') { S.setup = true; render(true) }
   else if (a === 'nosetup') { S.setup = false; render(true) }
+  else if (a === 'notify') await askNotify(b);
+  else if (a === 'ntfyNew') await ntfyNew(b);
+  else if (a === 'ntfyCopy') { try { await navigator.clipboard.writeText(S.ntfy); toast('שם הערוץ הועתק') } catch { toast('לא הצלחתי להעתיק. אפשר לסמן ולהעתיק ידנית.') } }
+  else if (a === 'ntfyTest') { b.disabled = true; const ok = await pushNtfy('בדיקה מ' + (CONFIG.title || 'האפליקציה'), 'ככה תיראה התראה על רשימה חדשה מהצוות.'); b.disabled = false; toast(ok ? 'נשלחה התראת בדיקה' : 'השליחה ל-ntfy נכשלה. בדקו את החיבור.') }
   else if (a === 'mtab') { S.mtab = b.dataset.t; render(true) }
   else if (a === 'stab') { S.stab = b.dataset.t; render(true) }
   else if (a === 'send') {

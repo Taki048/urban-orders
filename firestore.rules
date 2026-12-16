@@ -92,6 +92,12 @@ service cloud.firestore {
         || (member() && pid == me().id && request.resource.data.userId == pid);
     }
 
+    // App settings, such as the ntfy channel for alerts: everyone on the team reads, managers write.
+    match /settings/{id} {
+      allow read: if member();
+      allow write: if admin();
+    }
+
     // Shift plans: managers build them, everyone reads.
     match /plans/{week} {
       allow read: if member();
