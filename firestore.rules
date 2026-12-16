@@ -15,6 +15,15 @@ service cloud.firestore {
     function member() { return signedIn() && exists(sessPath()) && exists(userPath(myCode())); }
     function me() { return get(userPath(myCode())).data; }
     function admin() { return member() && me().role == 'admin'; }
+    // Moving your own account to a new PIN in one batch: copy the doc unchanged (bar mustChange),
+    // point your session at it and delete the old one.
+    function newPin() { return getAfter(sessPath()).data.pin; }
+    function selfRekey(code) {
+      return member() && code != myCode() && newPin() == code
+        && request.resource.data.diff(me()).affectedKeys().hasOnly(['mustChange'])
+        && request.resource.data.get('mustChange', false) == false
+        && !existsAfter(userPath(myCode()));
+    }
     function setupDone() { return exists(/databases/$(database)/documents/meta/setup); }
 
     match /users/{code} {
@@ -25,13 +34,16 @@ service cloud.firestore {
       allow create: if (code.matches('^[0-9]{4,6}$') || code.matches('^p-[a-z0-9]+$')) && (admin()
         || (signedIn() && !setupDone()
             && existsAfter(/databases/$(database)/documents/meta/setup)
-            && request.resource.data.role == 'admin'))
+            && request.resource.data.role == 'admin')
+        || selfRekey(code))
         && request.resource.data.hidden == false;
       // A hidden (master) user is invisible in the app and only it can change itself.
       allow update: if admin()
         && (!resource.data.get('hidden', false) || code == myCode())
         && request.resource.data.get('hidden', false) == resource.data.get('hidden', false);
-      allow delete: if admin() && code != myCode() && !resource.data.get('hidden', false);
+      allow delete: if (admin() && code != myCode() && !resource.data.get('hidden', false))
+        || (member() && code == myCode() && newPin() != code
+            && !exists(userPath(newPin())) && existsAfter(userPath(newPin())));
     }
 
     match /sessions/{uid} {

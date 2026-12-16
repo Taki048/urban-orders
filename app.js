@@ -114,6 +114,7 @@ function stopAll() { unsubs.forEach(f => f()); unsubs = []; stopWeek() }
 function stopWeek() { wkUnsubs.forEach(f => f()); wkUnsubs = [] }
 function setMe(pin, data, force = true) {
   const roleChanged = S.me && S.me.role !== data.role;
+  if (data.mustChange) { stopAll(); S.me = { pin, ...data }; S.state = 'newpin'; render(true); return }
   S.me = { pin, ...data }; S.state = 'ready';
   if (!unsubs.length || roleChanged) subscribe();
   render(force || roleChanged);
@@ -184,6 +185,7 @@ function render(force) {
   else if (S.state === 'error') m.innerHTML = `<div class="empty"><h2>אין חיבור</h2><p>${esc(S.err)}</p></div>`;
   else if (S.state === 'loading') m.innerHTML = '<p class="mut">טוען…</p>';
   else if (S.state === 'login') renderLogin(m);
+  else if (S.state === 'newpin') renderNewPin(m);
   else if (v === 'order') renderOrder(m);
   else if (v === 'totals') renderTotals(m);
   else if (v === 'shifts') renderShifts(m);
@@ -208,6 +210,29 @@ function renderLogin(m) {
   <p id="lerr" class="err" role="alert"></p>
   <div class="keys">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(key).join('')}<button type="button" class="kp fn" data-act="kp" data-k="del" aria-label="מחיקה">⌫</button>${key(0)}<button class="kp go" aria-label="כניסה">כניסה</button></div></form>
   ${new URLSearchParams(location.search).has('setup') ? '<p class="small mut" style="margin-top:28px;text-align:center">פעם ראשונה? <button class="link" data-act="setup">יצירת מנהל ראשון</button></p>' : ''}`;
+}
+
+// A code set by a manager is temporary: the first login asks for a personal one.
+const weakPin = p => /^(\d)\1+$/.test(p) || '01234567890'.includes(p) || '09876543210'.includes(p);
+function renderNewPin(m) {
+  m.innerHTML = `<form id="npF" class="pinpad"><h2 class="disp">היי ${esc(S.me.name)}, בחרו קוד אישי</h2>
+  <p class="mut">הקוד שקיבלתם ממנהל זמני. בחרו קוד אישי חדש של 4–6 ספרות. איתו תיכנסו מעכשיו.</p>
+  <label for="np1">קוד חדש</label><input id="np1" class="pinin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="new-password">
+  <label for="np2">שוב, לאישור</label><input id="np2" class="pinin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="new-password">
+  <p id="nperr" class="err" role="alert"></p><button class="btn wide">שמירת הקוד</button></form>
+  <p style="text-align:center"><button class="link" data-act="logout">יציאה</button></p>`;
+}
+async function changeOwnPin(f) {
+  const a = $('#np1').value.replace(/\D/g, ''), b2 = $('#np2').value.replace(/\D/g, ''), err = $('#nperr');
+  const bad = !pinOk(a) ? 'הקוד צריך להיות 4–6 ספרות.' : a !== b2 ? 'שני הקודים לא זהים.' : a === S.me.pin ? 'זה הקוד הזמני. בחרו קוד אחר.' : weakPin(a) ? 'קוד קל מדי לניחוש (כמו 1111 או 1234). בחרו אחר.' : '';
+  if (bad) { err.textContent = bad; return }
+  const btn = f.querySelector('button'); btn.disabled = true; err.textContent = '';
+  try {
+    if ((await getDoc(D('users', a))).exists()) { err.textContent = 'הקוד הזה תפוס. בחרו אחר.'; btn.disabled = false; return }
+    const { pin: old, mustChange, ...data } = S.me, b = writeBatch(fs);
+    b.set(D('users', a), data); b.delete(D('users', old)); b.set(D('sessions', uid), { pin: a, at: Date.now() });
+    await b.commit(); document.activeElement?.blur(); setMe(a, data); toast('הקוד נשמר. מעכשיו נכנסים איתו.');
+  } catch (e2) { console.error(e2); err.textContent = errMsg(e2); btn.disabled = false }
 }
 
 /* ---------- order ---------- */
@@ -394,7 +419,7 @@ function buildView() {
   const pub = S.plan?.published;
   return `<h2>זמינות הצוות</h2><p class="mut">${answered} מתוך ${users.length} שלחו זמינות לשבוע הזה.</p>${table}
   ${notes.length ? `<div class="sec"><h3>הערות</h3>${notes.map(a => `<div class="list-note"><b>${esc(a.name)}:</b> ${esc(a.note)}</div>`).join('')}</div>` : ''}
-  <h2 style="margin-top:28px">בניית סידור</h2><p class="mut">לוחצים על שם כדי לשבץ. ירוק מלא = משובץ. מסגרת ירוקה = יכול, אדומה = לא יכול.</p>
+  <h2 style="margin-top:28px">בניית סידור</h2><p class="mut">לוחצים על שם כדי לשבץ. מילוי בהיר = משובץ. מסגרת ירוקה = יכול, אדומה = לא יכול.</p>
   ${DAYS.map((name, d) => `<div class="card"><h3 style="margin:0">${name} ${dm(addDays(d0, d))}</h3>${SHIFTS.map(sh => `<div class="shift"><b>${sh.label}</b><div class="chips">${people(d, sh.k).map(u => `<button class="pc ${st(u, d, sh.k)}${assigned(d, sh.k, u.id) ? ' on' : ''}" data-act="assign" data-d="${d}" data-s="${sh.k}" data-id="${esc(u.id)}">${esc(u.name)}</button>`).join('')}</div></div>`).join('')}</div>`).join('')}
   <div class="card hot"><h3 style="margin:0 0 6px">שליחה לצוות</h3><p class="small mut">${pub ? `פורסם ${when(S.plan.publishedAt)}. שינויים נשמרים ומתעדכנים לכולם.` : 'הצוות יראה את הסידור באפליקציה אחרי פרסום.'}</p>
   <div class="acts"><button class="btn" data-act="publish">${pub ? 'עדכון ופרסום' : 'פרסום לצוות'}</button><button class="btn wa" data-act="sendgroup">שליחה לקבוצה בוואטסאפ</button></div>
@@ -411,8 +436,8 @@ function renderManage(m) {
     <label for="uk">קוד כניסה <span class="mut">(ריק = קוד אקראי)</span></label><input id="uk" inputmode="numeric" pattern="[0-9]{4,6}" maxlength="6" autocomplete="off" placeholder="4–6 ספרות" style="direction:ltr;text-align:right">
     <label for="ur">תפקיד</label><select id="ur"><option value="crew">צוות: שולח רשימות וזמינות</option><option value="admin">מנהל: גם מזמין, בונה סידור ועורך</option></select>
     <p><button class="btn wide">הוספה</button></p></form>
-    <div class="sec">${S.users.map((u, i) => `<div class="who"><div><b>${esc(u.name)}</b> <span class="tag${u.role === 'admin' ? ' adm' : ''}">${u.role === 'admin' ? 'מנהל' : 'צוות'}</span>${u.key === S.me.pin ? ' <span class="mut small">(את/ה)</span>' : ''}
-      <div class="two" style="margin-top:6px"><div><span class="fl">קוד כניסה</span>${u.key === S.me.pin ? `<b class="code" style="display:block;font-size:18px;padding:9px;margin:0">${esc(u.key)}</b>` : `<input class="small" style="min-height:40px;direction:ltr;text-align:right" inputmode="numeric" maxlength="6" aria-label="קוד כניסה של ${esc(u.name)}" data-upin="${esc(u.key)}" value="${esc(u.pending ? '' : u.key)}" placeholder="חסר קוד – הוסיפו">`}</div>
+    <div class="sec">${S.users.map((u, i) => `<div class="who"><div><b>${esc(u.name)}</b> <span class="tag${u.role === 'admin' ? ' adm' : ''}">${u.role === 'admin' ? 'מנהל' : 'צוות'}</span>${u.mustChange ? ' <span class="tag">קוד זמני</span>' : ''}${u.key === S.me.pin ? ' <span class="mut small">(את/ה)</span>' : ''}
+      <div class="two" style="margin-top:6px"><div><span class="fl">קוד כניסה</span>${u.key === S.me.pin ? `<b class="code" style="display:block;font-size:18px;padding:9px;margin:0">${esc(u.key)}</b>` : `<input class="small" style="min-height:40px;direction:ltr;text-align:right" inputmode="numeric" maxlength="6" aria-label="קוד כניסה של ${esc(u.name)}" data-upin="${esc(u.key)}" value="${esc(u.mustChange ? u.key : '')}" placeholder="${u.pending ? 'חסר קוד – הוסיפו' : 'קוד אישי מוסתר · הקלידו לאיפוס'}">`}</div>
       <div><span class="fl">טלפון לוואטסאפ</span><input class="small" style="min-height:40px;direction:ltr;text-align:right" type="tel" aria-label="טלפון של ${esc(u.name)}" data-uphone="${esc(u.key)}" value="${esc(u.phone ? phoneShow(u.phone) : '')}" placeholder="טלפון (לוואטסאפ)"></div></div></div>
       ${inviteLink(u)}
       ${u.key === S.me.pin ? '' : `<button class="mini" data-act="role" data-key="${esc(u.key)}">${u.role === 'admin' ? 'להפוך לצוות' : 'להפוך למנהל'}</button><button class="mini danger" data-act="udel" data-key="${esc(u.key)}">הסרה</button>`}</div>`).join('')}</div>`;
@@ -437,7 +462,7 @@ function renderManage(m) {
 }
 function inviteLink(u) {
   const ph = phoneId(u.phone); if (!ph || u.pending) return '';
-  const txt = `היי ${u.name}! זה הקישור ל${CONFIG.title || 'הזמנות'} – הזמנות ומשמרות:\n${URL_APP}\nקוד הכניסה שלך: ${u.key}`;
+  const txt = `היי ${u.name}! זה הקישור ל${CONFIG.title || 'הזמנות'} – הזמנות ומשמרות:\n${URL_APP}\n${u.mustChange ? `קוד כניסה זמני: ${u.key}\nבכניסה הראשונה תתבקש/י לבחור קוד אישי.` : 'נכנסים עם הקוד האישי שלך.'}`;
   return `<a class="mini" href="https://wa.me/${ph}?text=${encodeURIComponent(txt)}" target="_blank" rel="noopener">שליחת קישור</a>`;
 }
 async function move(col, list, id, d) {
@@ -451,8 +476,8 @@ async function rekeyUser(u, newPin) {
   if (!pinOk(id)) { render(true); return toast('הקוד צריך להיות 4–6 ספרות') }
   if (id === u.key) return;
   try { if ((await getDoc(D('users', id))).exists()) { render(true); return toast('הקוד הזה תפוס, בחרו אחר') } } catch { }
-  const { key, pending, ...data } = u, b = writeBatch(fs);
-  b.set(D('users', id), { ...data, hidden: false });
+  const { key, pending, mustChange, ...data } = u, b = writeBatch(fs);
+  b.set(D('users', id), { ...data, hidden: false, mustChange: true });
   b.delete(D('users', key));
   await act(() => b.commit(), `הקוד של ${u.name} נשמר`);
 }
@@ -469,6 +494,7 @@ main.addEventListener('click', async e => {
   else if (a === 'dec') setQty(b.dataset.pid, Math.max(0, (c[b.dataset.pid] || 0) - 1));
   else if (a === 'xinc' || a === 'xdec') { const x = S.extra[S.vid], i = +b.dataset.i; x[i].qty += a === 'xinc' ? 1 : -1; if (x[i].qty <= 0) x.splice(i, 1); saveDraft(); paintExtras(); paintFoot() }
   else if (a === 'delOrder') { if (!arm(b)) return; await act(() => deleteDoc(D('orders', b.dataset.id)), 'הרשימה נמחקה') }
+  else if (a === 'logout') logout();
   else if (a === 'kp') { const i = $('#lc'), k = b.dataset.k; if (k === 'del') i.value = i.value.slice(0, -1); else if (i.value.length < 6) i.value += k; $('#lerr').textContent = '' }
   else if (a === 'setup') { S.setup = true; render(true) }
   else if (a === 'nosetup') { S.setup = false; render(true) }
@@ -537,6 +563,7 @@ main.addEventListener('click', async e => {
 });
 main.addEventListener('submit', async e => {
   e.preventDefault(); const f = e.target;
+  if (f.id === 'npF') return changeOwnPin(f);
   if (f.id === 'loginF') {
     const pin = $('#lc').value.replace(/\D/g, ''), err = $('#lerr');
     if (!pinOk(pin)) { err.textContent = 'הקוד הוא 4–6 ספרות.'; return }
@@ -583,7 +610,7 @@ main.addEventListener('submit', async e => {
       if (!pin) do { pin = genPin() } while ((await getDoc(D('users', pin))).exists());
     } catch { }
     await act(async () => {
-      await setDoc(D('users', pin), { id: rid(), name, phone: ph, role: $('#ur').value, hidden: false, created: Date.now() });
+      await setDoc(D('users', pin), { id: rid(), name, phone: ph, role: $('#ur').value, hidden: false, mustChange: true, created: Date.now() });
       document.activeElement?.blur(); f.reset();
     }, `${name} נוסף/ה עם הקוד ${pin}`);
     btn.disabled = false; render(true);
