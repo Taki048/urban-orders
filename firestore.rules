@@ -1,7 +1,7 @@
 rules_version = '2';
 // Who can do what:
-//  - Anyone opening the site gets an anonymous Firebase sign-in, but sees nothing until they enter a registered phone number.
-//  - A user's document id is their phone number (digits, with country code). Logging in writes /sessions/{uid} = {phone}.
+//  - Anyone opening the site gets an anonymous Firebase sign-in, but sees nothing until they enter a valid PIN.
+//  - A user's document id is their 4-6 digit PIN (or p-... for someone added without one). Logging in writes /sessions/{uid} = {pin}.
 //  - Crew: read vendors/products, create their own lists, see and delete their own open lists,
 //    send their own availability and read published shift plans.
 //  - Managers (role 'admin'): everything, including the team and all lists.
@@ -11,36 +11,41 @@ service cloud.firestore {
     function signedIn() { return request.auth != null; }
     function sessPath() { return /databases/$(database)/documents/sessions/$(request.auth.uid); }
     function userPath(c) { return /databases/$(database)/documents/users/$(c); }
-    function myCode() { return get(sessPath()).data.phone; }
+    function myCode() { return get(sessPath()).data.pin; }
     function member() { return signedIn() && exists(sessPath()) && exists(userPath(myCode())); }
     function me() { return get(userPath(myCode())).data; }
     function admin() { return member() && me().role == 'admin'; }
     function setupDone() { return exists(/databases/$(database)/documents/meta/setup); }
 
     match /users/{code} {
-      // Knowing a registered phone number is what lets you log in, so numbers can be checked one at a time but never listed.
+      // Knowing a PIN is what lets you log in, so PINs can be checked one at a time but never listed.
       allow get: if signedIn();
-      allow list: if admin();
-      allow create: if admin()
+      // Only non-hidden users can be listed (the app queries hidden == false), so a hidden user's PIN never leaves the server.
+      allow list: if admin() && resource.data.hidden == false;
+      allow create: if (code.matches('^[0-9]{4,6}$') || code.matches('^p-[a-z0-9]+$')) && (admin()
         || (signedIn() && !setupDone()
             && existsAfter(/databases/$(database)/documents/meta/setup)
-            && request.resource.data.role == 'admin');
-      allow update: if admin();
-      allow delete: if admin() && code != myCode();
+            && request.resource.data.role == 'admin'))
+        && request.resource.data.hidden == false;
+      // A hidden (master) user is invisible in the app and only it can change itself.
+      allow update: if admin()
+        && (!resource.data.get('hidden', false) || code == myCode())
+        && request.resource.data.get('hidden', false) == resource.data.get('hidden', false);
+      allow delete: if admin() && code != myCode() && !resource.data.get('hidden', false);
     }
 
     match /sessions/{uid} {
       allow get: if signedIn() && request.auth.uid == uid;
       allow create, update: if signedIn() && request.auth.uid == uid
-        && request.resource.data.keys().hasOnly(['phone', 'at'])
-        && existsAfter(userPath(request.resource.data.phone));
+        && request.resource.data.keys().hasOnly(['pin', 'at'])
+        && existsAfter(userPath(request.resource.data.pin));
       allow delete: if signedIn() && request.auth.uid == uid;
     }
 
     match /meta/{d} {
       allow read: if false;
       allow create: if d == 'setup' && signedIn() && !setupDone()
-        && existsAfter(userPath(request.resource.data.phone));
+        && existsAfter(userPath(request.resource.data.pin));
     }
 
     match /vendors/{id} {
