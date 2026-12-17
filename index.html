@@ -93,6 +93,16 @@ textarea{min-height:80px;resize:vertical}
 .addx{display:flex;gap:8px;margin-top:10px}
 .addx input:first-child{flex:1}
 .addx input.q{width:80px;flex:none}
+.ttabs{margin:0 0 14px}
+.ttabs small{font:500 12px var(--mono);opacity:.8}
+.ctools{display:flex;gap:4px;flex:none}
+.ctools .mini{padding:6px 10px}
+.ctools .mini[disabled]{opacity:.3}
+.cprog{margin:0 0 6px}
+.cprog b{font-size:15px}
+.bar{height:6px;border-radius:3px;background:var(--g5);margin:6px 0 4px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--or);transition:width .2s}
+.cprog.all .bar i{background:var(--g11)}
 .wk{display:flex;align-items:center;gap:8px;margin:12px 0}
 .wk b{flex:1;text-align:center;font-size:16px;font-weight:600}
 .wk .mini{min-width:44px;justify-content:center}
@@ -215,7 +225,7 @@ details[open]>summary::before{transform:rotate(-90deg)}
   </div>
 </header>
 <main><div class="wrap"><div id="banner"></div><div id="main"><p class="mut">טוען…</p></div></div></main>
-<div class="foot" id="foot" hidden><div class="wrap"><button class="btn ghost" id="clearBtn">ניקוי</button><button class="btn" id="sendBtn">שליחת רשימה</button></div></div>
+<div class="foot" id="foot" hidden><div class="wrap"><button class="btn ghost" id="clearBtn" aria-label="איפוס ההזמנה לספק הזה">איפוס</button><button class="btn" id="sendBtn">שליחת רשימה</button></div></div>
 <div id="toast" role="status" aria-live="polite"><span></span></div>
 <footer><img src="logo.png" alt="Happy"></footer>
 <noscript><p style="padding:16px">האפליקציה צריכה JavaScript.</p></noscript>

@@ -2,9 +2,10 @@
 
 A mobile web app for the bar crew to order produce and handle shifts.
 
-- **Crew**: log in with your 4–6 digit PIN, pick a vendor, tick what's needed (+/− for quantity, add items that aren't listed), and send. Send which days you can open or close, with notes, and see your shifts.
+- **Crew**: log in with your 4–6 digit PIN, pick a vendor, tick what's needed (+/− for quantity, add items that aren't listed), and send. An unsent list stays as a draft on that phone until it is sent or reset with "איפוס" (press twice); nothing clears it by itself, and "הזמנה חוזרת" adds to it rather than replacing it. Send which days you can open or close, with notes, and see your shifts.
 - **Everyone**: "משימות" is a shared to-do list. Anyone on the team sees what needs doing, ticks an item when it's done (with undo), and adds items of their own, once or repeating every day, week or month. Managers can delete any task and clear the done ones; others can delete only what they added.
-- **Managers**: see every open list added up per vendor, send it on WhatsApp or SMS with one tap (each vendor has its own message), and the list moves into the order history. Build the weekly shift plan from everyone's availability and send it to the team. Manage vendors, products and the team.
+- **Everyone**: "פתיחה" and "סגירה", next to the tasks under "משימות", are checklists for opening and closing. Whoever is on the shift ticks each item as they do it and sees how much is left; the ticks clear by themselves each day. Managers write and order the items.
+- **Managers**: see every open list added up per vendor, send it on WhatsApp or SMS with one tap (each vendor has its own message), and the list moves into the order history. "הזמן" on a vendor's card moves its lists into your own draft on "הזמנה" instead, quantities added up, so you can change and add to them and send them as one list. Until you send, they wait under "בטיוטה אצל מנהל" so nobody orders them twice; "איפוס" on the draft gives them back. Build the weekly shift plan from everyone's availability and send it to the team. Manage vendors, products and the team.
 
 The board ("לוח") has three parts. **בריף**: managers write what the team needs to know for the shift, and everyone sees the latest one on top. **הודעות**: anyone writes a short message the whole team sees. **חוסרים**: someone on the crew writes what they need for work that isn't a supplier order, like a new sink strainer or a knife; managers see all open ones in one list, tick each one when it's handled, and the person who asked sees that.
 
@@ -43,6 +44,14 @@ Briefs, messages and shortages live in Firestore (`briefs`, `messages`, `request
 - **חוסרים**: crew see only their own: open ones say they're waiting for a manager, handled ones say who handled them and when. They can delete one until it's handled. Managers see every open one (oldest first), tick it when it's handled (with undo), delete any, and clear the handled ones. A new one alerts managers the same way a new list does (below), and opens "חוסרים" when tapped.
 
 The number on "לוח" counts briefs and messages from others that you haven't opened yet (from the last two days, remembered per phone), plus open shortages for managers. Someone who has the app open on another page gets a short message on screen when a new brief or message comes in.
+
+## Opening and closing checklists
+
+The "משימות" page has three tabs: the tasks, then one checklist per shift in `config.js` (`shifts`: פתיחה, סגירה). Items live in Firestore (`checks`). Deploy the rules once after merging, or the checklist tabs say they aren't on yet: `npx firebase-tools deploy --only firestore:rules`.
+
+- Managers add items, move them up or down, and delete them (× twice). Crew can't change the items.
+- Anyone on the team ticks an item, or unticks it, and the item shows who ticked it and when. A tick counts for that day only: the day turns over at `dayStartHour` (5 AM), so each opening starts with a clean list and nothing has to be reset. An item not ticked today shows who did it last.
+- Each tab shows how much is done today (for example 3/8), and the list says when everything is done.
 
 ## Alerts for managers
 

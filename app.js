@@ -51,15 +51,18 @@ const nextWeek = dkey(addDays(weekStart(new Date()), 7));
 const S = {
   state: 'loading', me: null, view: 'order', mtab: 'vendors', stab: 'build',
   vendors: [], products: [], orders: [], users: [], sends: [],
-  vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}),
+  vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}), taken: ls.get('po.taken', {}),
   filter: '', open: {}, pending: false, setup: false, err: '', hv: '',
-  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', reqs: [], reqsDone: [], reqOk: true, posts: { brief: [], msg: [] }, boardOk: { brief: true, msg: true }, btab: 'brief', seen: ls.get('po.seen', {}), week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
+  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', checks: [], chkOk: true, ttab: ls.get('po.ttab', 'tasks'), reqs: [], reqsDone: [], reqOk: true, posts: { brief: [], msg: [] }, boardOk: { brief: true, msg: true }, btab: 'brief', seen: ls.get('po.seen', {}), week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
 };
 const isAdmin = () => S.me?.role === 'admin';
-const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note) };
+// Unsent drafts live on this phone until sent or reset with "איפוס". Ask the browser not to clear the site's storage by itself.
+try { navigator.storage?.persist?.().catch(() => {}) } catch { }
+const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note); ls.set('po.taken', S.taken) };
 const vById = id => S.vendors.find(v => v.id === id);
 const prodsOf = vid => S.products.filter(p => p.vendorId === vid);
 const openOrders = () => S.orders.filter(o => o.status === 'open');
+const heldOrders = () => S.orders.filter(o => o.status === 'taken');  // lists a manager took into their own draft
 const myOpen = () => S.orders.filter(o => o.userId === S.me?.id && o.status === 'open');
 const draftCount = vid => Object.values(S.cart[vid] || {}).filter(q => q > 0).length + (S.extra[vid] || []).length;
 $('#title').textContent = CONFIG.title || 'הזמנות';
@@ -138,7 +141,7 @@ function subscribe() {
   subscribeReqs();
   subscribeBoard();
   if (isAdmin()) {
-    unsubs.push(onSnapshot(query(collection(fs, 'orders'), where('status', '==', 'open')), s => { S.orders = s.docs.map(d => ({ id: d.id, ...d.data() })); banner(''); render(); alertNew(s) }, fail));
+    unsubs.push(onSnapshot(query(collection(fs, 'orders'), where('status', 'in', ['open', 'taken'])), s => { S.orders = s.docs.map(d => ({ id: d.id, ...d.data() })); banner(''); render(); alertNew(s) }, fail));
     startAlerts();
     unsubs.push(live(query(collection(fs, 'sends'), orderBy('at', 'desc'), limit(300)), 'sends'));
     unsubs.push(onSnapshot(query(collection(fs, 'users'), where('hidden', '==', false)), s => { S.users = s.docs.map(d => ({ key: d.id, ...d.data() })).sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name, 'he') : a.role === 'admin' ? -1 : 1)); render() }, fail));
@@ -162,7 +165,7 @@ async function logout(msg) {
   stopAll();
   try { if (uid) await deleteDoc(D('sessions', uid)) } catch { }
   setBadge(0);
-  Object.assign(S, { ntfy: '', todos: [], todosDone: [], todosRep: [], reqs: [], reqsDone: [], posts: { brief: [], msg: [] }, me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
+  Object.assign(S, { ntfy: '', todos: [], todosDone: [], todosRep: [], checks: [], reqs: [], reqsDone: [], posts: { brief: [], msg: [] }, me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
   location.hash = ''; render(true); if (msg) toast(msg);
 }
 
@@ -291,10 +294,11 @@ function subscribeTodos() {
   on(query(collection(fs, 'todos'), where('done', '==', false)), 'todos');
   on(query(collection(fs, 'todos'), orderBy('doneAt', 'desc'), limit(40)), 'todosDone', l => l.filter(t => t.done));
   on(query(collection(fs, 'todos'), where('repeat', 'in', Object.keys(REPEAT))), 'todosRep');
+  subscribeChecks();
 }
 // The open-task count in the menu; recomputed on a timer too, so repeating tasks reappear after midnight.
 const openTodoCount = () => todoLists().open.length;
-setInterval(() => { if (S.state === 'ready' && S.todosRep.length) { render(); paintTasks() } }, 5 * 60e3);
+setInterval(() => { if (S.state === 'ready' && (S.todosRep.length || S.checks.length)) { render(); paintTasks(); paintChecks() } }, 5 * 60e3);
 const canDelTodo = t => isAdmin() || t.byId === S.me?.id;
 function todoRow(t) {
   const del = canDelTodo(t) ? `<button class="mini danger" data-act="tdel" data-id="${esc(t.id)}" aria-label="מחיקת ${esc(t.text)}">×</button>` : '';
@@ -312,7 +316,9 @@ function paintTasks() {
     + (done.length ? `<div class="sec"><div class="chead"><h3 style="font-size:13px;color:var(--g11)">בוצע לאחרונה</h3>${isAdmin() && clearable ? '<button class="mini danger" data-act="tclear">מחיקת מה שבוצע</button>' : ''}</div>${done.map(todoRow).join('')}</div>` : '');
 }
 function renderTasks(m) {
-  m.innerHTML = `<h2>משימות</h2><p class="mut">מה צריך לעשות במשמרת. מסמנים כשסיימתם, וכל אחד יכול להוסיף משימה.</p>
+  const tab = ttab();
+  if (tab !== 'tasks') return renderChecklist(m, tab);
+  m.innerHTML = `${ttabsHtml()}<h2>משימות</h2><p class="mut">מה צריך לעשות במשמרת. מסמנים כשסיימתם, וכל אחד יכול להוסיף משימה.</p>
   <form id="tF"><div class="addx"><input id="tn" maxlength="${TODO_MAX}" placeholder="משימה חדשה, למשל לנקות את המקרר" aria-label="משימה חדשה" autocomplete="off"><button class="btn">הוספה</button></div>
   <div class="seg" role="group" aria-label="חוזרת?">${[['', 'פעם אחת'], ...Object.entries(REPEAT)].map(([k, l]) => `<button type="button" data-act="trep" data-r="${k}" aria-pressed="${S.trep === k}">${l}</button>`).join('')}</div></form>
   <div id="tlist" style="margin-top:12px"></div>`;
@@ -445,7 +451,7 @@ const tabCount = t => t === 'need' ? openReqCount() : unseen(t);
 const boardCount = () => openReqCount() + unseen('brief') + unseen('msg');
 const canDelPost = (k, p) => isAdmin() || (k === 'msg' && p.byId === S.me?.id);
 function postRow(k, p, top) {
-  const del = canDelPost(k, p) ? `<button class="mini danger" data-act="pdel" data-k="${k}" data-id="${esc(p.id)}" aria-label="מחיקה">×</button>` : '';
+  const del = canDelPost(k, p) ? `<button class="mini danger" data-act="postdel" data-k="${k}" data-id="${esc(p.id)}" aria-label="מחיקה">×</button>` : '';
   const head = k === 'msg' ? `<b>${esc(p.by || '')}</b> ` : '';
   return `<div class="row post${top ? ' top' : ''}"><div class="pbody"><div class="pt">${head}${esc(p.text)}</div><span class="un tmeta">${k === 'brief' ? esc(p.by || '') + ' · ' : ''}${when(p.created)}</span></div>${del}</div>`;
 }
@@ -487,6 +493,69 @@ async function addPost(k) {
   i.value = '';
   const ok = await act(() => setDoc(doc(collection(fs, POST_COL[k])), { text, by: S.me.name, byId: S.me.id, created: Date.now() }), k === 'brief' ? 'הבריף פורסם' : 'ההודעה נשלחה');
   if (!ok && !i.value) i.value = text;
+}
+
+/* ---------- opening and closing checklists ---------- */
+// A fixed list per shift (פתיחה, סגירה: the shifts in config.js) that managers write once. Whoever is on the shift
+// ticks each item as they do it, so they can check themselves that nothing was missed. Ticks count for the day only:
+// like a daily task, an item is "done" when it was ticked since the day turned over (CONFIG.dayStartHour), so every
+// morning the lists start clean with nothing to reset. Each tick keeps who did it and when, for managers to see.
+// Crew can tick and untick; only managers add, remove or reorder items. Own error handler, like the tasks list.
+const CHK_MAX = 200;
+const isChecked = c => (c.doneAt || 0) >= periodStart('daily');
+const chkItems = k => S.checks.filter(c => c.list === k).sort((a, b) => (a.sort || 0) - (b.sort || 0) || (a.created || 0) - (b.created || 0));
+const ttab = () => SHIFTS.some(x => x.k === S.ttab) ? S.ttab : 'tasks';
+function subscribeChecks() {
+  unsubs.push(onSnapshot(collection(fs, 'checks'), s => { S.checks = s.docs.map(d => ({ id: d.id, ...d.data() })); S.chkOk = true; render(); paintChecks() },
+    e => { console.error(e); S.chkOk = false; render(); paintChecks() }));
+}
+// Tabs on top of the tasks page: the to-do list, then one checklist per shift with how much of it is done today.
+function ttabsHtml() {
+  const t = ttab(), cnt = k => { const l = chkItems(k); return l.length ? ` <small>${l.filter(isChecked).length}/${l.length}</small>` : '' };
+  return `<div class="seg ttabs" role="group" aria-label="משימות וצ׳קליסטים"><button type="button" data-act="ttab" data-t="tasks" aria-pressed="${t === 'tasks'}">משימות</button>${SHIFTS.map(x => `<button type="button" data-act="ttab" data-t="${esc(x.k)}" aria-pressed="${t === x.k}">${esc(x.label)}${cnt(x.k)}</button>`).join('')}</div>`;
+}
+function chkRow(c, i, n) {
+  const on = isChecked(c), adm = isAdmin();
+  const meta = on ? `סומן ע״י ${esc(c.doneBy || '')} · ${when(c.doneAt)}` : c.doneAt ? `לאחרונה: ${esc(c.doneBy || '')} · ${when(c.doneAt)}` : '';
+  const tools = adm ? `<span class="ctools"><button class="mini" data-act="cup" data-id="${esc(c.id)}" aria-label="להעלות: ${esc(c.text)}"${i ? '' : ' disabled'}>↑</button><button class="mini" data-act="cdown" data-id="${esc(c.id)}" aria-label="להוריד: ${esc(c.text)}"${i < n - 1 ? '' : ' disabled'}>↓</button><button class="mini danger" data-act="cdel" data-id="${esc(c.id)}" aria-label="מחיקת ${esc(c.text)}">×</button></span>` : '';
+  return `<div class="row todo${on ? ' on' : ''}"><button class="tick" data-act="${on ? 'cundo' : 'cdone'}" data-id="${esc(c.id)}" aria-pressed="${on}" aria-label="${on ? 'ביטול הסימון' : 'סימון שבוצע'}: ${esc(c.text)}"><span class="box"></span><span><span class="nm">${esc(c.text)}</span>${meta ? `<span class="un tmeta">${meta}</span>` : ''}</span></button>${tools}</div>`;
+}
+// Only the list and the tab counts are redrawn, so a live tick never wipes what a manager is typing.
+function paintChecks() {
+  const tabs = document.querySelector('.ttabs'); if (tabs) tabs.outerHTML = ttabsHtml();
+  const el = document.getElementById('clist'); if (!el) return;
+  if (!S.chkOk) { el.innerHTML = '<p class="mut small">הצ׳קליסטים עוד לא פעילים: מנהל צריך לעדכן את חוקי Firestore. הפרטים ב-README.</p>'; return }
+  const k = el.dataset.list, l = chkItems(k), d = l.filter(isChecked).length;
+  if (!l.length) { el.innerHTML = `<div class="empty"><h2>הצ׳קליסט ריק</h2><p>${isAdmin() ? 'הוסיפו למעלה את מה שצריך לעשות, פריט אחרי פריט.' : 'מנהל עוד לא הוסיף פריטים לצ׳קליסט הזה.'}</p></div>`; return }
+  el.innerHTML = `<div class="cprog${d === l.length ? ' all' : ''}"><div class="chead"><b>${d === l.length ? 'הכל בוצע היום' : `${d} מתוך ${l.length} בוצעו היום`}</b></div><div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="${l.length}" aria-valuenow="${d}" aria-label="התקדמות"><i style="width:${Math.round(100 * d / l.length)}%"></i></div></div>`
+    + l.map((c, i) => chkRow(c, i, l.length)).join('');
+}
+function renderChecklist(m, k) {
+  const label = SHIFTS.find(x => x.k === k)?.label || k;
+  m.innerHTML = `${ttabsHtml()}<h2>צ׳קליסט ${esc(label)}</h2><p class="mut">מסמנים כל דבר שעשיתם ב${esc(label)}, ככה בודקים ששום דבר לא נשכח. הסימונים מתאפסים כל יום ב-${DAY_START}:00.</p>
+  ${isAdmin() ? `<form id="cF"><div class="addx"><input id="cn" maxlength="${CHK_MAX}" placeholder="פריט חדש, למשל להדליק את המזגן" aria-label="פריט חדש לצ׳קליסט ${esc(label)}" autocomplete="off"><button class="btn">הוספה</button></div></form>` : ''}
+  <div id="clist" data-list="${esc(k)}" style="margin-top:12px"></div>`;
+  paintChecks();
+}
+async function addCheck() {
+  const k = ttab(), i = $('#cn'), text = i.value.trim().slice(0, CHK_MAX); if (!text || k === 'tasks') return;
+  i.value = ''; const l = chkItems(k), sort = l.length ? Math.max(...l.map(c => c.sort || 0)) + 1 : 1;
+  await act(() => setDoc(doc(collection(fs, 'checks')), { list: k, text, sort, by: S.me.name, byId: S.me.id, created: Date.now() }), 'הפריט נוסף');
+}
+const chkFields = () => ({ doneBy: deleteField(), doneById: deleteField(), doneAt: deleteField() });
+async function tickCheck(id, on) {
+  const c = S.checks.find(x => x.id === id); if (!c) return;
+  if (!on) return act(() => updateDoc(D('checks', id), chkFields()), 'הסימון בוטל');
+  await act(() => updateDoc(D('checks', id), { doneBy: S.me.name, doneById: S.me.id, doneAt: Date.now() }), `בוצע: ${c.text}`,
+    () => act(() => updateDoc(D('checks', id), chkFields()), 'הסימון בוטל'));
+}
+// Swap with the neighbour above or below, in one write.
+async function moveCheck(id, dir) {
+  const c = S.checks.find(x => x.id === id); if (!c) return;
+  const l = chkItems(c.list), i = l.indexOf(c), o = l[i + dir]; if (!o) return;
+  const bt = writeBatch(fs);
+  l.forEach((x, j) => { const want = j === i ? i + dir + 1 : j === i + dir ? i + 1 : j + 1; if (x.sort !== want) bt.update(D('checks', x.id), { sort: want }) });
+  await act(() => bt.commit());
 }
 
 /* ---------- render ---------- */
@@ -583,6 +652,7 @@ function renderOrder(m) {
   const v = vById(S.vid), ps = prodsOf(v.id), c = S.cart[v.id] || {};
   m.innerHTML = `<div class="back"><button class="link" data-act="vback">→ חזרה לספקים</button></div>
   <h2>${esc(v.name)}</h2>
+  ${(S.taken[v.id] || []).length ? `<p class="small mut">${plural(S.taken[v.id].length, 'רשימה אחת מהצוות כבר בפנים', 'רשימות מהצוות כבר בפנים')}. "איפוס" מחזיר אותן ל"להזמנה".</p>` : ''}
   ${ps.length > 8 ? `<input id="flt" type="search" placeholder="חיפוש ב-${ps.length} פריטים" aria-label="חיפוש" value="${esc(S.filter)}" style="margin-top:8px">` : ''}
   <div id="plist" style="margin-top:8px">${ps.length ? ps.map(p => { const q = c[p.id] || 0; return `<div class="row${q ? ' on' : ''}" data-pid="${esc(p.id)}" data-k="${esc((p.name || '').toLowerCase())}"><button class="tick" data-act="tick" data-pid="${esc(p.id)}"><span class="box"></span><span><span class="nm">${esc(p.name)}</span> <span class="un">${esc(p.unit || '')}</span></span></button><div class="step"><button class="m" data-act="dec" data-pid="${esc(p.id)}" aria-label="פחות ${esc(p.name)}">−</button><b>${q ? fmt(q) : ''}</b><button class="p" data-act="inc" data-pid="${esc(p.id)}" aria-label="עוד ${esc(p.name)}">+</button></div></div>` }).join('') : '<p class="mut">אין עדיין מוצרים לספק הזה. אפשר להוסיף למטה.</p>'}</div>
   <div class="sec"><h3>משהו שלא ברשימה?</h3><div id="xlist"></div>
@@ -593,7 +663,7 @@ function renderOrder(m) {
 function applyFilter() { const f = S.filter.trim().toLowerCase(); document.querySelectorAll('#plist .row').forEach(r => r.hidden = !!f && !r.dataset.k.includes(f)) }
 function paintRow(pid) { const r = document.querySelector(`#plist .row[data-pid="${CSS.escape(pid)}"]`); if (!r) return; const q = (S.cart[S.vid] || {})[pid] || 0; r.classList.toggle('on', q > 0); r.querySelector('.step b').textContent = q ? fmt(q) : '' }
 function paintExtras() { const x = S.extra[S.vid] || [], el = $('#xlist'); if (!el) return; el.innerHTML = x.map((it, i) => `<div class="row on"><div class="tick"><span class="box"></span><span class="nm">${esc(it.name)}</span></div><div class="step"><button class="m" data-act="xdec" data-i="${i}" aria-label="פחות">−</button><b>${fmt(it.qty)}</b><button class="p" data-act="xinc" data-i="${i}" aria-label="עוד">+</button></div></div>`).join('') }
-function paintFoot() { const n = draftCount(S.vid), b = $('#sendBtn'); b.textContent = n ? `שליחת רשימה · ${plural(n, 'פריט אחד', 'פריטים')}` : 'שליחת רשימה'; b.disabled = !n; $('#clearBtn').disabled = !n }
+function paintFoot() { const n = draftCount(S.vid), b = $('#sendBtn'); b.textContent = n ? `שליחת רשימה · ${plural(n, 'פריט אחד', 'פריטים')}` : 'שליחת רשימה'; b.disabled = !n; $('#clearBtn').disabled = !n && !(S.note[S.vid] || '').trim() }
 function setQty(pid, q) { const c = S.cart[S.vid] || (S.cart[S.vid] = {}); if (q > 0) c[pid] = q; else delete c[pid]; saveDraft(); paintRow(pid); paintFoot() }
 
 async function sendList() {
@@ -602,11 +672,17 @@ async function sendList() {
   for (const p of prodsOf(v.id)) if (c[p.id] > 0) items.push({ pid: p.id, name: p.name, unit: p.unit || '', qty: c[p.id] });
   for (const x of S.extra[v.id] || []) items.push({ pid: null, name: x.name, unit: '', qty: x.qty });
   if (!items.length) return;
+  const tk = S.taken[v.id] || [], held = tk.filter(id => heldOrders().some(o => o.id === id));
+  if (held.length < tk.length && !confirm('חלק מהרשימות שלקחת להזמנה הזאת חזרו בינתיים ל"להזמנה", ושם הן עדיין מחכות. הפריטים שלהן יופיעו פעמיים. לשלוח בכל זאת?')) return;
   const b = $('#sendBtn'); b.disabled = true; b.textContent = 'שולח…';
   try {
-    await setDoc(doc(collection(fs, 'orders')), { userId: S.me.id, who: S.me.name, vendorId: v.id, vendorName: v.name, items, note: (S.note[v.id] || '').trim(), status: 'open', created: Date.now() });
+    const t = Date.now(), ref = doc(collection(fs, 'orders')), bt = writeBatch(fs);
+    const from = held.map(id => ({ id, who: S.orders.find(o => o.id === id)?.who || '' }));
+    bt.set(ref, { userId: S.me.id, who: S.me.name, vendorId: v.id, vendorName: v.name, items, note: (S.note[v.id] || '').trim(), status: 'open', created: t, ...(from.length ? { from } : {}) });
+    for (const id of held) bt.update(D('orders', id), { status: 'merged', mergedInto: ref.id, mergedAt: t });
+    await bt.commit();
     pushNtfy(`רשימה חדשה ל${v.name}`, `${S.me.name}: ${plainItems(items)}` + ((S.note[v.id] || '').trim() ? `\n${(S.note[v.id] || '').trim()}` : ''));
-    delete S.cart[v.id]; delete S.extra[v.id]; delete S.note[v.id]; saveDraft();
+    delete S.cart[v.id]; delete S.extra[v.id]; delete S.note[v.id]; delete S.taken[v.id]; saveDraft();
     S.vid = null; S.filter = ''; render(true); scrollTo(0, 0); toast(`נשלח: ${plural(items.length, 'פריט אחד', 'פריטים')} ל${v.name}`);
   } catch (e) { console.error(e); toast(errMsg(e)); paintFoot() }
 }
@@ -652,6 +728,7 @@ function renderTotals(m) {
   m.innerHTML = `<h2>להזמנה</h2><p class="mut">כל הרשימות הפתוחות, מחוברות לפי ספק. אחרי שליחה הן יורדות מכאן ונשמרות בהיסטוריה.</p>
   ${notifyCard()}
   ${ntfyCard()}
+  ${heldCard()}
   ${gs.length ? gs.map((G, gi) => {
     const ppl = [...new Set(G.orders.map(o => o.who))], ph = phoneId(G.v?.phone), via = G.v?.via || 'whatsapp';
     const rec = recentSends(G), last = vendorSends(G)[0];
@@ -663,10 +740,11 @@ function renderTotals(m) {
     ${G.notes.map(n => `<div class="list-note"><b>${esc(n.who)}:</b> ${esc(n.note)}</div>`).join('')}
     <div class="acts">
       ${ph ? `<button class="btn ${via === 'whatsapp' ? 'wa' : ''}" data-act="send" data-g="${gi}">שליחה ב${via === 'sms' ? 'SMS' : 'וואטסאפ'}</button>` : ''}
+      ${G.v ? `<button class="btn${ph ? ' ghost' : ''}" data-act="take" data-g="${gi}">הזמן</button>` : ''}
       <button class="btn ghost" data-act="copy" data-g="${gi}">העתקה</button>
       <button class="btn ghost" data-act="ordered" data-g="${gi}">סימון כהוזמן</button>
     </div>
-    ${ph ? '' : `<p class="small mut">הוסיפו טלפון ל${esc(G.name)} בניהול כדי לשלוח בוואטסאפ בלחיצה.</p>`}
+    ${ph ? '' : `<p class="small mut">הוסיפו טלפון ל${esc(G.name)} בניהול כדי לשלוח בוואטסאפ בלחיצה. "הזמן" מעביר את הפריטים להזמנה שלך, להוסיף ולשנות לפני ששולחים.</p>`}
     <div id="cb${gi}"></div>
     <details class="sec"><summary>${plural(G.orders.length, 'רשימה אחת', 'רשימות')} לפי אנשים</summary>${G.orders.map(o => `<div class="who"><div><b>${esc(o.who)}</b> <span class="mut small">· ${when(o.created)}</span><br><span class="small">${itemsText(o.items)}</span></div><button class="mini danger" data-act="delOrder" data-id="${esc(o.id)}">מחיקה</button></div>`).join('')}</details></div>`
   }).join('') : `<div class="empty"><h2>הכל הוזמן</h2><p>כשהצוות ישלח רשימות הן יופיעו כאן, מחוברות לפי ספק ומוכנות לשליחה.</p></div>`}`;
@@ -697,6 +775,53 @@ async function gotLine(G, k) {
   }
   b.set(sref, { vendorId: G.vid || '', vendorName: G.name, via: 'item', text: lineText(L), lines: [{ name: L.name, unit: L.unit, qty: L.qty, who: [...L.who.keys()] }], orders: touched.map(o => ({ id: o.id, who: o.who, note: '' })), at: t, by: S.me.name });
   await act(() => b.commit(), `${L?.name || 'פריט'} ירד מהרשימה`, () => restore_(snap, sref.id));
+}
+
+// "הזמן": a manager takes a vendor's open lists into their own draft on "הזמנה", to change and add to them
+// and send them as one list. The lists leave "להזמנה" (status 'taken'), so nobody orders them twice, and other
+// managers see whose draft holds them. Sending the draft marks them 'merged'; clearing the draft gives them back.
+const draftOf = vid => ({ cart: { ...(S.cart[vid] || {}) }, extra: (S.extra[vid] || []).map(x => ({ ...x })), note: S.note[vid], taken: [...(S.taken[vid] || [])] });
+function setDraft(vid, d) {
+  for (const [k, val] of [['cart', d.cart], ['extra', d.extra], ['note', d.note], ['taken', d.taken]]) {
+    if (val === undefined || (Array.isArray(val) ? !val.length : typeof val === 'object' && !Object.keys(val).length)) delete S[k][vid]; else S[k][vid] = val;
+  }
+  saveDraft();
+}
+async function takeToDraft(G) {
+  const vid = G.vid, v = vById(vid); if (!v) return toast('הספק הזה כבר לא קיים');
+  const prev = draftOf(vid), d = draftOf(vid), t = Date.now(), b = writeBatch(fs);
+  for (const L of G.list) {
+    if (S.products.some(p => p.id === L.k && p.vendorId === vid)) d.cart[L.k] = (d.cart[L.k] || 0) + L.qty;
+    else {
+      const name = L.unit ? `${L.name} (${L.unit})` : L.name, same = d.extra.find(x => x.name.trim().toLowerCase() === name.trim().toLowerCase());
+      if (same) same.qty += L.qty; else d.extra.push({ name, qty: L.qty });
+    }
+  }
+  const names = [...new Set(G.orders.map(o => o.who).filter(Boolean))];
+  d.note = [(prev.note || '').trim(), names.length ? `מהרשימות של ${names.join(', ')}` : '', ...G.notes.map(n => `${n.who}: ${n.note}`)].filter(Boolean).join('\n');
+  d.taken = [...new Set([...d.taken, ...G.orders.map(o => o.id)])];
+  for (const o of G.orders) b.update(D('orders', o.id), { status: 'taken', takenAt: t, takenBy: S.me.name, takenById: S.me.id });
+  const ok = await act(() => b.commit(), `${plural(G.list.length, 'פריט אחד עבר', 'פריטים עברו')} להזמנה שלך ל${G.name}`, async () => {
+    const ub = writeBatch(fs);
+    for (const o of G.orders) ub.update(D('orders', o.id), { status: 'open', takenAt: deleteField(), takenBy: deleteField(), takenById: deleteField() });
+    if (await act(() => ub.commit(), 'בוטל, חזר ל"להזמנה"')) { setDraft(vid, prev); render(true) }
+  });
+  if (!ok) return;
+  setDraft(vid, d);
+  S.vid = vid; S.filter = ''; location.hash = 'order';
+}
+// Give lists held in a draft back to "להזמנה". Only lists still held are touched.
+async function giveBack(ids, ok) {
+  const held = ids.filter(id => heldOrders().some(o => o.id === id)); if (!held.length) return true;
+  const b = writeBatch(fs);
+  for (const id of held) b.update(D('orders', id), { status: 'open', takenAt: deleteField(), takenBy: deleteField(), takenById: deleteField() });
+  return act(() => b.commit(), ok);
+}
+function heldCard() {
+  const hs = heldOrders(); if (!hs.length) return '';
+  const by = new Map(); for (const o of hs) { const k = (o.takenById || o.takenBy || '') + '|' + (o.vendorName || ''); if (!by.has(k)) by.set(k, []); by.get(k).push(o) }
+  return `<div class="card"><h3>בטיוטה אצל מנהל</h3><p class="small mut">רשימות שמנהל לקח להזמנה שלו ועוד לא שלח. "איפוס" בטיוטה מחזיר אותן לכאן.</p>
+  ${[...by.values()].map(os => `<div class="who"><div><b>${esc(os[0].vendorName)}</b> <span class="mut small">· ${os[0].takenById === S.me.id ? 'בטיוטה שלך' : 'אצל ' + esc(os[0].takenBy || 'מנהל')} · ${ago(os[0].takenAt || Date.now())}</span><br><span class="small">${os.map(o => `${esc(o.who)}: ${itemsText(o.items)}`).join('<br>')}</span></div>${os[0].takenById === S.me.id ? `<button class="mini" data-act="pick" data-id="${esc(os[0].vendorId)}" data-go="order">לטיוטה</button>` : `<button class="mini" data-act="giveBack" data-ids="${esc(os.map(o => o.id).join(','))}">החזרה</button>`}</div>`).join('')}</div>`;
 }
 
 /* ---------- history (admin) ---------- */
@@ -824,7 +949,7 @@ const main = $('#main');
 main.addEventListener('click', async e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const a = b.dataset.act, c = S.cart[S.vid] || {};
-  if (a === 'pick') { S.vid = b.dataset.id; S.filter = ''; render(true); scrollTo(0, 0) }
+  if (a === 'pick') { S.vid = b.dataset.id; S.filter = ''; if (b.dataset.go && location.hash !== '#order') { location.hash = 'order'; return } render(true); scrollTo(0, 0) }
   else if (a === 'vback') { S.vid = null; render(true); scrollTo(0, 0) }
   else if (a === 'tick') setQty(b.dataset.pid, c[b.dataset.pid] ? 0 : 1);
   else if (a === 'inc') setQty(b.dataset.pid, (c[b.dataset.pid] || 0) + 1);
@@ -840,6 +965,10 @@ main.addEventListener('click', async e => {
   else if (a === 'ntfyCopy') { try { await navigator.clipboard.writeText(S.ntfy); toast('שם הערוץ הועתק') } catch { toast('לא הצלחתי להעתיק. אפשר לסמן ולהעתיק ידנית.') } }
   else if (a === 'ntfyTest') { b.disabled = true; const ok = await pushNtfy('בדיקה מ' + (CONFIG.title || 'האפליקציה'), 'ככה תיראה התראה על רשימה חדשה מהצוות.'); b.disabled = false; toast(ok ? 'נשלחה התראת בדיקה' : 'השליחה ל-ntfy נכשלה. בדקו את החיבור.') }
   else if (a === 'trep') { S.trep = b.dataset.r; b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)) }
+  else if (a === 'ttab') { S.ttab = b.dataset.t; ls.set('po.ttab', S.ttab); render(true) }
+  else if (a === 'cdone' || a === 'cundo') await tickCheck(b.dataset.id, a === 'cdone');
+  else if (a === 'cup' || a === 'cdown') await moveCheck(b.dataset.id, a === 'cup' ? -1 : 1);
+  else if (a === 'cdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('checks', b.dataset.id)), 'הפריט נמחק') }
   else if (a === 'tdone') await doneTodo(b.dataset.id);
   else if (a === 'tundo') await act(() => updateDoc(D('todos', b.dataset.id), undoneFields()), 'חזר לרשימה');
   else if (a === 'tdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('todos', b.dataset.id)), 'המשימה נמחקה') }
@@ -848,7 +977,7 @@ main.addEventListener('click', async e => {
     await act(async () => { const bt = writeBatch(fs); ids.forEach(id => bt.delete(D('todos', id))); await bt.commit() }, plural(ids.length, 'משימה אחת נמחקה', 'משימות נמחקו'));
   }
   else if (a === 'btab') location.hash = 'board/' + b.dataset.t;
-  else if (a === 'pdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D(POST_COL[b.dataset.k], b.dataset.id)), 'נמחק') }
+  else if (a === 'postdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D(POST_COL[b.dataset.k], b.dataset.id)), 'נמחק') }
   else if (a === 'rdone') await doneReq(b.dataset.id);
   else if (a === 'rundo') await act(() => updateDoc(D('requests', b.dataset.id), reopenFields()), 'חזר לפתוחות');
   else if (a === 'rdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('requests', b.dataset.id)), 'הבקשה נמחקה') }
@@ -865,6 +994,8 @@ main.addEventListener('click', async e => {
     else window.open(`https://wa.me/${ph}?text=${encodeURIComponent(txt)}`, '_blank', 'noopener');
     await markOrdered(G, G.v?.via || 'whatsapp', `נשלח ל${G.name} ונשמר בהיסטוריה`);
   }
+  else if (a === 'take') { const G = lastGroups[+b.dataset.g]; if (G) { b.disabled = true; await takeToDraft(G); b.disabled = false } }
+  else if (a === 'giveBack') { if (!arm(b, 'להחזיר?')) return; await giveBack(b.dataset.ids.split(','), 'חזר ל"להזמנה"') }
   else if (a === 'copy') {
     const G = lastGroups[+b.dataset.g], txt = messageText(G.v, G.list);
     try { await navigator.clipboard.writeText(txt); toast('הועתק. אפשר להדביק בהודעה לספק.') }
@@ -876,8 +1007,12 @@ main.addEventListener('click', async e => {
   else if (a === 'again') {
     const s = S.sends.find(x => x.id === b.dataset.id); if (!s) return;
     const v = vById(s.vendorId); if (!v) return toast('הספק הזה כבר לא קיים');
-    const c2 = S.cart[v.id] = {}, ex = S.extra[v.id] = [];
-    for (const L of s.lines || []) { const p = prodsOf(v.id).find(p => p.name === L.name); if (p) c2[p.id] = L.qty; else ex.push({ name: L.name, qty: L.qty }) }
+    // Adds to whatever is already in the draft; it never replaces an unsent draft.
+    const c2 = S.cart[v.id] || (S.cart[v.id] = {}), ex = S.extra[v.id] || (S.extra[v.id] = []);
+    for (const L of s.lines || []) {
+      const p = prodsOf(v.id).find(p => p.name === L.name), same = !p && ex.find(x => x.name.trim().toLowerCase() === String(L.name).trim().toLowerCase());
+      if (p) c2[p.id] = (c2[p.id] || 0) + L.qty; else if (same) same.qty += L.qty; else ex.push({ name: L.name, qty: L.qty });
+    }
     saveDraft(); S.vid = v.id; location.hash = 'order';
   }
   else if (a === 'pdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('products', b.dataset.id))) }
@@ -947,6 +1082,7 @@ main.addEventListener('submit', async e => {
   else if (f.id === 'rF') await addReq();
   else if (f.id === 'bF') await addPost('brief');
   else if (f.id === 'mF') await addPost('msg');
+  else if (f.id === 'cF') await addCheck();
   else if (f.id === 'xF') {
     const n = $('#xn').value.trim(); if (!n) return;
     const q = parseFloat($('#xq').value.replace(',', '.')) || 1;
@@ -995,7 +1131,13 @@ main.addEventListener('change', async e => {
 });
 main.addEventListener('toggle', e => { const d = e.target; if (d.dataset?.open) S.open[d.dataset.open] = d.open }, true);
 $('#sendBtn').addEventListener('click', sendList);
-$('#clearBtn').addEventListener('click', e => { if (!arm(e.currentTarget)) return; delete S.cart[S.vid]; delete S.extra[S.vid]; delete S.note[S.vid]; saveDraft(); render(true) });
+$('#clearBtn').addEventListener('click', async e => {
+  if (!arm(e.currentTarget, 'לאפס הכל?')) return;
+  const vid = S.vid, tk = S.taken[vid] || [];
+  if (tk.length && !await giveBack(tk, 'ההזמנה אופסה והרשימות חזרו ל"להזמנה"')) return;
+  delete S.cart[vid]; delete S.extra[vid]; delete S.note[vid]; delete S.taken[vid]; saveDraft(); render(true);
+  if (!tk.length) toast('ההזמנה אופסה');
+});
 $('#me').addEventListener('click', e => { if (arm(e.currentTarget, 'לחצו שוב ליציאה')) logout() });
 
 function route() { const [h, t] = location.hash.slice(1).split('/'); S.view = ['order', 'totals', 'tasks', 'board', 'shifts', 'history', 'manage'].includes(h) ? h : 'order'; if (h === 'board' && BTABS[t]) S.btab = t; render(true); scrollTo(0, 0) }

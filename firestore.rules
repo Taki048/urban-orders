@@ -3,8 +3,9 @@ rules_version = '2';
 //  - Anyone opening the site gets an anonymous Firebase sign-in, but sees nothing until they enter a valid PIN.
 //  - A user's document id is their 4-6 digit PIN (or p-... for someone added without one). Logging in writes /sessions/{uid} = {pin}.
 //  - Crew: read vendors/products, create their own lists, see and delete their own open lists,
-//    send their own availability, read published shift plans, read, add and tick off team tasks,
-//    read the shift brief, write to the team board, and send managers shortages (seeing only their own).
+//    send their own availability, read published shift plans, read, add and tick off team tasks, tick the
+//    opening and closing checklists, read the shift brief, write to the team board, and send managers
+//    shortages (seeing only their own).
 //  - Managers (role 'admin'): everything, including the team and all lists.
 //  - The very first manager is created once through /meta/setup; after that only managers add people.
 service cloud.firestore {
@@ -153,6 +154,25 @@ service cloud.firestore {
       allow read: if member();
       allow create: if post(500);
       allow delete: if admin() || (member() && resource.data.byId == me().id);
+    }
+
+    // Opening and closing checklists: managers write the items, everyone reads them and ticks or unticks an item
+    // (only the tick fields, and a tick only in their own name). A tick counts for the day it was made.
+    match /checks/{id} {
+      allow read: if member();
+      allow create: if admin()
+        && request.resource.data.keys().hasOnly(['list', 'text', 'sort', 'by', 'byId', 'created'])
+        && request.resource.data.list is string
+        && request.resource.data.list.size() > 0 && request.resource.data.list.size() <= 20
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 200
+        && request.resource.data.sort is number;
+      allow update: if admin() || (member()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['doneBy', 'doneById', 'doneAt'])
+        && ((request.resource.data.get('doneById', '') == me().id && request.resource.data.doneAt is number
+             && request.resource.data.doneBy is string)
+          || !request.resource.data.keys().hasAny(['doneBy', 'doneById', 'doneAt'])));
+      allow delete: if admin();
     }
 
     // Shift plans: managers build them, everyone reads.
