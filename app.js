@@ -51,15 +51,18 @@ const nextWeek = dkey(addDays(weekStart(new Date()), 7));
 const S = {
   state: 'loading', me: null, view: 'order', mtab: 'vendors', stab: 'build',
   vendors: [], products: [], orders: [], users: [], sends: [],
-  vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}),
+  vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}), taken: ls.get('po.taken', {}),
   filter: '', open: {}, pending: false, setup: false, err: '', hv: '',
   ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', checks: [], chkOk: true, ttab: ls.get('po.ttab', 'tasks'), week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
 };
 const isAdmin = () => S.me?.role === 'admin';
-const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note) };
+// Unsent drafts live on this phone until sent or reset with "איפוס". Ask the browser not to clear the site's storage by itself.
+try { navigator.storage?.persist?.().catch(() => {}) } catch { }
+const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note); ls.set('po.taken', S.taken) };
 const vById = id => S.vendors.find(v => v.id === id);
 const prodsOf = vid => S.products.filter(p => p.vendorId === vid);
 const openOrders = () => S.orders.filter(o => o.status === 'open');
+const heldOrders = () => S.orders.filter(o => o.status === 'taken');  // lists a manager took into their own draft
 const myOpen = () => S.orders.filter(o => o.userId === S.me?.id && o.status === 'open');
 const draftCount = vid => Object.values(S.cart[vid] || {}).filter(q => q > 0).length + (S.extra[vid] || []).length;
 $('#title').textContent = CONFIG.title || 'הזמנות';
@@ -136,7 +139,7 @@ function subscribe() {
   unsubs.push(live(query(collection(fs, 'products'), orderBy('sort')), 'products'));
   subscribeTodos();
   if (isAdmin()) {
-    unsubs.push(onSnapshot(query(collection(fs, 'orders'), where('status', '==', 'open')), s => { S.orders = s.docs.map(d => ({ id: d.id, ...d.data() })); banner(''); render(); alertNew(s) }, fail));
+    unsubs.push(onSnapshot(query(collection(fs, 'orders'), where('status', 'in', ['open', 'taken'])), s => { S.orders = s.docs.map(d => ({ id: d.id, ...d.data() })); banner(''); render(); alertNew(s) }, fail));
     startAlerts();
     unsubs.push(live(query(collection(fs, 'sends'), orderBy('at', 'desc'), limit(300)), 'sends'));
     unsubs.push(onSnapshot(query(collection(fs, 'users'), where('hidden', '==', false)), s => { S.users = s.docs.map(d => ({ key: d.id, ...d.data() })).sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name, 'he') : a.role === 'admin' ? -1 : 1)); render() }, fail));
@@ -487,6 +490,7 @@ function renderOrder(m) {
   const v = vById(S.vid), ps = prodsOf(v.id), c = S.cart[v.id] || {};
   m.innerHTML = `<div class="back"><button class="link" data-act="vback">→ חזרה לספקים</button></div>
   <h2>${esc(v.name)}</h2>
+  ${(S.taken[v.id] || []).length ? `<p class="small mut">${plural(S.taken[v.id].length, 'רשימה אחת מהצוות כבר בפנים', 'רשימות מהצוות כבר בפנים')}. "איפוס" מחזיר אותן ל"להזמנה".</p>` : ''}
   ${ps.length > 8 ? `<input id="flt" type="search" placeholder="חיפוש ב-${ps.length} פריטים" aria-label="חיפוש" value="${esc(S.filter)}" style="margin-top:8px">` : ''}
   <div id="plist" style="margin-top:8px">${ps.length ? ps.map(p => { const q = c[p.id] || 0; return `<div class="row${q ? ' on' : ''}" data-pid="${esc(p.id)}" data-k="${esc((p.name || '').toLowerCase())}"><button class="tick" data-act="tick" data-pid="${esc(p.id)}"><span class="box"></span><span><span class="nm">${esc(p.name)}</span> <span class="un">${esc(p.unit || '')}</span></span></button><div class="step"><button class="m" data-act="dec" data-pid="${esc(p.id)}" aria-label="פחות ${esc(p.name)}">−</button><b>${q ? fmt(q) : ''}</b><button class="p" data-act="inc" data-pid="${esc(p.id)}" aria-label="עוד ${esc(p.name)}">+</button></div></div>` }).join('') : '<p class="mut">אין עדיין מוצרים לספק הזה. אפשר להוסיף למטה.</p>'}</div>
   <div class="sec"><h3>משהו שלא ברשימה?</h3><div id="xlist"></div>
@@ -497,7 +501,7 @@ function renderOrder(m) {
 function applyFilter() { const f = S.filter.trim().toLowerCase(); document.querySelectorAll('#plist .row').forEach(r => r.hidden = !!f && !r.dataset.k.includes(f)) }
 function paintRow(pid) { const r = document.querySelector(`#plist .row[data-pid="${CSS.escape(pid)}"]`); if (!r) return; const q = (S.cart[S.vid] || {})[pid] || 0; r.classList.toggle('on', q > 0); r.querySelector('.step b').textContent = q ? fmt(q) : '' }
 function paintExtras() { const x = S.extra[S.vid] || [], el = $('#xlist'); if (!el) return; el.innerHTML = x.map((it, i) => `<div class="row on"><div class="tick"><span class="box"></span><span class="nm">${esc(it.name)}</span></div><div class="step"><button class="m" data-act="xdec" data-i="${i}" aria-label="פחות">−</button><b>${fmt(it.qty)}</b><button class="p" data-act="xinc" data-i="${i}" aria-label="עוד">+</button></div></div>`).join('') }
-function paintFoot() { const n = draftCount(S.vid), b = $('#sendBtn'); b.textContent = n ? `שליחת רשימה · ${plural(n, 'פריט אחד', 'פריטים')}` : 'שליחת רשימה'; b.disabled = !n; $('#clearBtn').disabled = !n }
+function paintFoot() { const n = draftCount(S.vid), b = $('#sendBtn'); b.textContent = n ? `שליחת רשימה · ${plural(n, 'פריט אחד', 'פריטים')}` : 'שליחת רשימה'; b.disabled = !n; $('#clearBtn').disabled = !n && !(S.note[S.vid] || '').trim() }
 function setQty(pid, q) { const c = S.cart[S.vid] || (S.cart[S.vid] = {}); if (q > 0) c[pid] = q; else delete c[pid]; saveDraft(); paintRow(pid); paintFoot() }
 
 async function sendList() {
@@ -506,11 +510,17 @@ async function sendList() {
   for (const p of prodsOf(v.id)) if (c[p.id] > 0) items.push({ pid: p.id, name: p.name, unit: p.unit || '', qty: c[p.id] });
   for (const x of S.extra[v.id] || []) items.push({ pid: null, name: x.name, unit: '', qty: x.qty });
   if (!items.length) return;
+  const tk = S.taken[v.id] || [], held = tk.filter(id => heldOrders().some(o => o.id === id));
+  if (held.length < tk.length && !confirm('חלק מהרשימות שלקחת להזמנה הזאת חזרו בינתיים ל"להזמנה", ושם הן עדיין מחכות. הפריטים שלהן יופיעו פעמיים. לשלוח בכל זאת?')) return;
   const b = $('#sendBtn'); b.disabled = true; b.textContent = 'שולח…';
   try {
-    await setDoc(doc(collection(fs, 'orders')), { userId: S.me.id, who: S.me.name, vendorId: v.id, vendorName: v.name, items, note: (S.note[v.id] || '').trim(), status: 'open', created: Date.now() });
+    const t = Date.now(), ref = doc(collection(fs, 'orders')), bt = writeBatch(fs);
+    const from = held.map(id => ({ id, who: S.orders.find(o => o.id === id)?.who || '' }));
+    bt.set(ref, { userId: S.me.id, who: S.me.name, vendorId: v.id, vendorName: v.name, items, note: (S.note[v.id] || '').trim(), status: 'open', created: t, ...(from.length ? { from } : {}) });
+    for (const id of held) bt.update(D('orders', id), { status: 'merged', mergedInto: ref.id, mergedAt: t });
+    await bt.commit();
     pushNtfy(`רשימה חדשה ל${v.name}`, `${S.me.name}: ${plainItems(items)}` + ((S.note[v.id] || '').trim() ? `\n${(S.note[v.id] || '').trim()}` : ''));
-    delete S.cart[v.id]; delete S.extra[v.id]; delete S.note[v.id]; saveDraft();
+    delete S.cart[v.id]; delete S.extra[v.id]; delete S.note[v.id]; delete S.taken[v.id]; saveDraft();
     S.vid = null; S.filter = ''; render(true); scrollTo(0, 0); toast(`נשלח: ${plural(items.length, 'פריט אחד', 'פריטים')} ל${v.name}`);
   } catch (e) { console.error(e); toast(errMsg(e)); paintFoot() }
 }
@@ -556,6 +566,7 @@ function renderTotals(m) {
   m.innerHTML = `<h2>להזמנה</h2><p class="mut">כל הרשימות הפתוחות, מחוברות לפי ספק. אחרי שליחה הן יורדות מכאן ונשמרות בהיסטוריה.</p>
   ${notifyCard()}
   ${ntfyCard()}
+  ${heldCard()}
   ${gs.length ? gs.map((G, gi) => {
     const ppl = [...new Set(G.orders.map(o => o.who))], ph = phoneId(G.v?.phone), via = G.v?.via || 'whatsapp';
     const rec = recentSends(G), last = vendorSends(G)[0];
@@ -567,10 +578,11 @@ function renderTotals(m) {
     ${G.notes.map(n => `<div class="list-note"><b>${esc(n.who)}:</b> ${esc(n.note)}</div>`).join('')}
     <div class="acts">
       ${ph ? `<button class="btn ${via === 'whatsapp' ? 'wa' : ''}" data-act="send" data-g="${gi}">שליחה ב${via === 'sms' ? 'SMS' : 'וואטסאפ'}</button>` : ''}
+      ${G.v ? `<button class="btn${ph ? ' ghost' : ''}" data-act="take" data-g="${gi}">הזמן</button>` : ''}
       <button class="btn ghost" data-act="copy" data-g="${gi}">העתקה</button>
       <button class="btn ghost" data-act="ordered" data-g="${gi}">סימון כהוזמן</button>
     </div>
-    ${ph ? '' : `<p class="small mut">הוסיפו טלפון ל${esc(G.name)} בניהול כדי לשלוח בוואטסאפ בלחיצה.</p>`}
+    ${ph ? '' : `<p class="small mut">הוסיפו טלפון ל${esc(G.name)} בניהול כדי לשלוח בוואטסאפ בלחיצה. "הזמן" מעביר את הפריטים להזמנה שלך, להוסיף ולשנות לפני ששולחים.</p>`}
     <div id="cb${gi}"></div>
     <details class="sec"><summary>${plural(G.orders.length, 'רשימה אחת', 'רשימות')} לפי אנשים</summary>${G.orders.map(o => `<div class="who"><div><b>${esc(o.who)}</b> <span class="mut small">· ${when(o.created)}</span><br><span class="small">${itemsText(o.items)}</span></div><button class="mini danger" data-act="delOrder" data-id="${esc(o.id)}">מחיקה</button></div>`).join('')}</details></div>`
   }).join('') : `<div class="empty"><h2>הכל הוזמן</h2><p>כשהצוות ישלח רשימות הן יופיעו כאן, מחוברות לפי ספק ומוכנות לשליחה.</p></div>`}`;
@@ -601,6 +613,53 @@ async function gotLine(G, k) {
   }
   b.set(sref, { vendorId: G.vid || '', vendorName: G.name, via: 'item', text: lineText(L), lines: [{ name: L.name, unit: L.unit, qty: L.qty, who: [...L.who.keys()] }], orders: touched.map(o => ({ id: o.id, who: o.who, note: '' })), at: t, by: S.me.name });
   await act(() => b.commit(), `${L?.name || 'פריט'} ירד מהרשימה`, () => restore_(snap, sref.id));
+}
+
+// "הזמן": a manager takes a vendor's open lists into their own draft on "הזמנה", to change and add to them
+// and send them as one list. The lists leave "להזמנה" (status 'taken'), so nobody orders them twice, and other
+// managers see whose draft holds them. Sending the draft marks them 'merged'; clearing the draft gives them back.
+const draftOf = vid => ({ cart: { ...(S.cart[vid] || {}) }, extra: (S.extra[vid] || []).map(x => ({ ...x })), note: S.note[vid], taken: [...(S.taken[vid] || [])] });
+function setDraft(vid, d) {
+  for (const [k, val] of [['cart', d.cart], ['extra', d.extra], ['note', d.note], ['taken', d.taken]]) {
+    if (val === undefined || (Array.isArray(val) ? !val.length : typeof val === 'object' && !Object.keys(val).length)) delete S[k][vid]; else S[k][vid] = val;
+  }
+  saveDraft();
+}
+async function takeToDraft(G) {
+  const vid = G.vid, v = vById(vid); if (!v) return toast('הספק הזה כבר לא קיים');
+  const prev = draftOf(vid), d = draftOf(vid), t = Date.now(), b = writeBatch(fs);
+  for (const L of G.list) {
+    if (S.products.some(p => p.id === L.k && p.vendorId === vid)) d.cart[L.k] = (d.cart[L.k] || 0) + L.qty;
+    else {
+      const name = L.unit ? `${L.name} (${L.unit})` : L.name, same = d.extra.find(x => x.name.trim().toLowerCase() === name.trim().toLowerCase());
+      if (same) same.qty += L.qty; else d.extra.push({ name, qty: L.qty });
+    }
+  }
+  const names = [...new Set(G.orders.map(o => o.who).filter(Boolean))];
+  d.note = [(prev.note || '').trim(), names.length ? `מהרשימות של ${names.join(', ')}` : '', ...G.notes.map(n => `${n.who}: ${n.note}`)].filter(Boolean).join('\n');
+  d.taken = [...new Set([...d.taken, ...G.orders.map(o => o.id)])];
+  for (const o of G.orders) b.update(D('orders', o.id), { status: 'taken', takenAt: t, takenBy: S.me.name, takenById: S.me.id });
+  const ok = await act(() => b.commit(), `${plural(G.list.length, 'פריט אחד עבר', 'פריטים עברו')} להזמנה שלך ל${G.name}`, async () => {
+    const ub = writeBatch(fs);
+    for (const o of G.orders) ub.update(D('orders', o.id), { status: 'open', takenAt: deleteField(), takenBy: deleteField(), takenById: deleteField() });
+    if (await act(() => ub.commit(), 'בוטל, חזר ל"להזמנה"')) { setDraft(vid, prev); render(true) }
+  });
+  if (!ok) return;
+  setDraft(vid, d);
+  S.vid = vid; S.filter = ''; location.hash = 'order';
+}
+// Give lists held in a draft back to "להזמנה". Only lists still held are touched.
+async function giveBack(ids, ok) {
+  const held = ids.filter(id => heldOrders().some(o => o.id === id)); if (!held.length) return true;
+  const b = writeBatch(fs);
+  for (const id of held) b.update(D('orders', id), { status: 'open', takenAt: deleteField(), takenBy: deleteField(), takenById: deleteField() });
+  return act(() => b.commit(), ok);
+}
+function heldCard() {
+  const hs = heldOrders(); if (!hs.length) return '';
+  const by = new Map(); for (const o of hs) { const k = (o.takenById || o.takenBy || '') + '|' + (o.vendorName || ''); if (!by.has(k)) by.set(k, []); by.get(k).push(o) }
+  return `<div class="card"><h3>בטיוטה אצל מנהל</h3><p class="small mut">רשימות שמנהל לקח להזמנה שלו ועוד לא שלח. "איפוס" בטיוטה מחזיר אותן לכאן.</p>
+  ${[...by.values()].map(os => `<div class="who"><div><b>${esc(os[0].vendorName)}</b> <span class="mut small">· ${os[0].takenById === S.me.id ? 'בטיוטה שלך' : 'אצל ' + esc(os[0].takenBy || 'מנהל')} · ${ago(os[0].takenAt || Date.now())}</span><br><span class="small">${os.map(o => `${esc(o.who)}: ${itemsText(o.items)}`).join('<br>')}</span></div>${os[0].takenById === S.me.id ? `<button class="mini" data-act="pick" data-id="${esc(os[0].vendorId)}" data-go="order">לטיוטה</button>` : `<button class="mini" data-act="giveBack" data-ids="${esc(os.map(o => o.id).join(','))}">החזרה</button>`}</div>`).join('')}</div>`;
 }
 
 /* ---------- history (admin) ---------- */
@@ -728,7 +787,7 @@ const main = $('#main');
 main.addEventListener('click', async e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const a = b.dataset.act, c = S.cart[S.vid] || {};
-  if (a === 'pick') { S.vid = b.dataset.id; S.filter = ''; render(true); scrollTo(0, 0) }
+  if (a === 'pick') { S.vid = b.dataset.id; S.filter = ''; if (b.dataset.go && location.hash !== '#order') { location.hash = 'order'; return } render(true); scrollTo(0, 0) }
   else if (a === 'vback') { S.vid = null; render(true); scrollTo(0, 0) }
   else if (a === 'tick') setQty(b.dataset.pid, c[b.dataset.pid] ? 0 : 1);
   else if (a === 'inc') setQty(b.dataset.pid, (c[b.dataset.pid] || 0) + 1);
@@ -764,6 +823,8 @@ main.addEventListener('click', async e => {
     else window.open(`https://wa.me/${ph}?text=${encodeURIComponent(txt)}`, '_blank', 'noopener');
     await markOrdered(G, G.v?.via || 'whatsapp', `נשלח ל${G.name} ונשמר בהיסטוריה`);
   }
+  else if (a === 'take') { const G = lastGroups[+b.dataset.g]; if (G) { b.disabled = true; await takeToDraft(G); b.disabled = false } }
+  else if (a === 'giveBack') { if (!arm(b, 'להחזיר?')) return; await giveBack(b.dataset.ids.split(','), 'חזר ל"להזמנה"') }
   else if (a === 'copy') {
     const G = lastGroups[+b.dataset.g], txt = messageText(G.v, G.list);
     try { await navigator.clipboard.writeText(txt); toast('הועתק. אפשר להדביק בהודעה לספק.') }
@@ -775,8 +836,12 @@ main.addEventListener('click', async e => {
   else if (a === 'again') {
     const s = S.sends.find(x => x.id === b.dataset.id); if (!s) return;
     const v = vById(s.vendorId); if (!v) return toast('הספק הזה כבר לא קיים');
-    const c2 = S.cart[v.id] = {}, ex = S.extra[v.id] = [];
-    for (const L of s.lines || []) { const p = prodsOf(v.id).find(p => p.name === L.name); if (p) c2[p.id] = L.qty; else ex.push({ name: L.name, qty: L.qty }) }
+    // Adds to whatever is already in the draft; it never replaces an unsent draft.
+    const c2 = S.cart[v.id] || (S.cart[v.id] = {}), ex = S.extra[v.id] || (S.extra[v.id] = []);
+    for (const L of s.lines || []) {
+      const p = prodsOf(v.id).find(p => p.name === L.name), same = !p && ex.find(x => x.name.trim().toLowerCase() === String(L.name).trim().toLowerCase());
+      if (p) c2[p.id] = (c2[p.id] || 0) + L.qty; else if (same) same.qty += L.qty; else ex.push({ name: L.name, qty: L.qty });
+    }
     saveDraft(); S.vid = v.id; location.hash = 'order';
   }
   else if (a === 'pdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('products', b.dataset.id))) }
@@ -892,7 +957,13 @@ main.addEventListener('change', async e => {
 });
 main.addEventListener('toggle', e => { const d = e.target; if (d.dataset?.open) S.open[d.dataset.open] = d.open }, true);
 $('#sendBtn').addEventListener('click', sendList);
-$('#clearBtn').addEventListener('click', e => { if (!arm(e.currentTarget)) return; delete S.cart[S.vid]; delete S.extra[S.vid]; delete S.note[S.vid]; saveDraft(); render(true) });
+$('#clearBtn').addEventListener('click', async e => {
+  if (!arm(e.currentTarget, 'לאפס הכל?')) return;
+  const vid = S.vid, tk = S.taken[vid] || [];
+  if (tk.length && !await giveBack(tk, 'ההזמנה אופסה והרשימות חזרו ל"להזמנה"')) return;
+  delete S.cart[vid]; delete S.extra[vid]; delete S.note[vid]; delete S.taken[vid]; saveDraft(); render(true);
+  if (!tk.length) toast('ההזמנה אופסה');
+});
 $('#me').addEventListener('click', e => { if (arm(e.currentTarget, 'לחצו שוב ליציאה')) logout() });
 
 function route() { const h = location.hash.slice(1); S.view = ['order', 'totals', 'tasks', 'shifts', 'history', 'manage'].includes(h) ? h : 'order'; render(true); scrollTo(0, 0) }
