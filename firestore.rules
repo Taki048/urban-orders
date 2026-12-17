@@ -5,7 +5,7 @@ rules_version = '2';
 //  - Crew: read vendors/products, create their own lists, see and delete their own open lists,
 //    send their own availability, read published shift plans, read, add and tick off team tasks, tick the
 //    opening and closing checklists, read the shift brief, write to the team board, and send managers
-//    shortages (seeing only their own).
+//    shortages (seeing only their own), and see their own stats.
 //  - Managers (role 'admin'): everything, including the team and all lists.
 //  - The very first manager is created once through /meta/setup; after that only managers add people.
 service cloud.firestore {
@@ -173,6 +173,33 @@ service cloud.firestore {
              && request.resource.data.doneBy is string)
           || !request.resource.data.keys().hasAny(['doneBy', 'doneById', 'doneAt'])));
       allow delete: if admin();
+    }
+
+    // Stats: one entry per tick of a task or checklist item, written in the same batch as the tick, so each entry matches
+    // a real tick in the person's own name. Crew read only their own entries; managers read all. Nobody edits an entry.
+    // An entry goes away when its tick is taken back (by whoever unticks it), and managers can delete any.
+    function itemAfter(kind, ref) {
+      return kind == 'task' ? getAfter(/databases/$(database)/documents/todos/$(ref)) : getAfter(/databases/$(database)/documents/checks/$(ref));
+    }
+    function itemBefore(kind, ref) {
+      return kind == 'task' ? get(/databases/$(database)/documents/todos/$(ref)) : get(/databases/$(database)/documents/checks/$(ref));
+    }
+    match /done/{id} {
+      allow read: if admin() || (member() && resource.data.byId == me().id);
+      allow create: if member()
+        && request.resource.data.keys().hasOnly(['kind', 'ref', 'text', 'by', 'byId', 'at', 'month'])
+        && request.resource.data.kind in ['task', 'check']
+        && request.resource.data.ref is string && request.resource.data.ref.size() > 0
+        && request.resource.data.text is string && request.resource.data.text.size() <= 200
+        && request.resource.data.by is string
+        && request.resource.data.byId == me().id
+        && request.resource.data.at is number
+        && request.resource.data.month is string && request.resource.data.month.matches('^[0-9]{4}-[0-9]{2}$')
+        && itemAfter(request.resource.data.kind, request.resource.data.ref).data.get('doneAt', 0) == request.resource.data.at
+        && itemAfter(request.resource.data.kind, request.resource.data.ref).data.get('doneById', '') == me().id;
+      allow delete: if resource == null || admin() || (member()
+        && itemBefore(resource.data.kind, resource.data.ref).data.get('doneAt', 0) == resource.data.at
+        && itemAfter(resource.data.kind, resource.data.ref).data.get('doneAt', 0) != resource.data.at);
     }
 
     // Shift plans: managers build them, everyone reads.

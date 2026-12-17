@@ -53,7 +53,7 @@ const S = {
   vendors: [], products: [], orders: [], users: [], sends: [],
   vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}), taken: ls.get('po.taken', {}),
   filter: '', open: {}, pending: false, setup: false, err: '', hv: '',
-  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', checks: [], chkOk: true, ttab: ls.get('po.ttab', 'tasks'), reqs: [], reqsDone: [], reqOk: true, posts: { brief: [], msg: [] }, boardOk: { brief: true, msg: true }, btab: 'brief', seen: ls.get('po.seen', {}), week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
+  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', checks: [], chkOk: true, ttab: ls.get('po.ttab', 'tasks'), reqs: [], reqsDone: [], reqOk: true, done: {}, statOk: true, statSub: '', plans: {}, speriod: 'week', posts: { brief: [], msg: [] }, boardOk: { brief: true, msg: true }, btab: 'brief', seen: ls.get('po.seen', {}), week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
 };
 const isAdmin = () => S.me?.role === 'admin';
 // Unsent drafts live on this phone until sent or reset with "איפוס". Ask the browser not to clear the site's storage by itself.
@@ -113,7 +113,7 @@ async function restore() {
   } catch (e) { console.error(e) }
   S.me = null; S.state = 'login'; render(true);
 }
-function stopAll() { unsubs.forEach(f => f()); unsubs = []; stopWeek() }
+function stopAll() { unsubs.forEach(f => f()); unsubs = []; S.statSub = ''; S.done = {}; S.plans = {}; stopWeek() }
 function stopWeek() { wkUnsubs.forEach(f => f()); wkUnsubs = [] }
 function setMe(pin, data, force = true) {
   const roleChanged = S.me && S.me.role !== data.role;
@@ -317,6 +317,7 @@ function paintTasks() {
 }
 function renderTasks(m) {
   const tab = ttab();
+  if (tab === 'stats') return renderStats(m);
   if (tab !== 'tasks') return renderChecklist(m, tab);
   m.innerHTML = `${ttabsHtml()}<h2>משימות</h2><p class="mut">מה צריך לעשות במשמרת. מסמנים כשסיימתם, וכל אחד יכול להוסיף משימה.</p>
   <form id="tF"><div class="addx"><input id="tn" maxlength="${TODO_MAX}" placeholder="משימה חדשה, למשל לנקות את המקרר" aria-label="משימה חדשה" autocomplete="off"><button class="btn">הוספה</button></div>
@@ -334,7 +335,9 @@ const todoById = id => S.todosRep.find(t => t.id === id) || S.todos.find(t => t.
 const undoneFields = () => ({ done: false, doneBy: deleteField(), doneById: deleteField(), doneAt: deleteField() });
 async function doneTodo(id) {
   const t = todoById(id); if (!t) return;
-  await act(() => updateDoc(D('todos', id), { done: true, doneBy: S.me.name, doneById: S.me.id, doneAt: Date.now() }), `בוצע: ${t.text}`, () => act(() => updateDoc(D('todos', id), undoneFields()), 'חזר לרשימה'));
+  const at = Date.now();
+  await act(() => tickLogged('task', id, t.text, { done: true, doneBy: S.me.name, doneById: S.me.id, doneAt: at }), `בוצע: ${t.text}`,
+    () => act(() => untickLogged('task', id, undoneFields(), at), 'חזר לרשימה'));
 }
 
 /* ---------- shortages: what someone on the crew needs from a manager ("חוסרים" on the board) ---------- */
@@ -504,7 +507,7 @@ async function addPost(k) {
 const CHK_MAX = 200;
 const isChecked = c => (c.doneAt || 0) >= periodStart('daily');
 const chkItems = k => S.checks.filter(c => c.list === k).sort((a, b) => (a.sort || 0) - (b.sort || 0) || (a.created || 0) - (b.created || 0));
-const ttab = () => SHIFTS.some(x => x.k === S.ttab) ? S.ttab : 'tasks';
+const ttab = () => S.ttab === 'stats' || SHIFTS.some(x => x.k === S.ttab) ? S.ttab : 'tasks';
 function subscribeChecks() {
   unsubs.push(onSnapshot(collection(fs, 'checks'), s => { S.checks = s.docs.map(d => ({ id: d.id, ...d.data() })); S.chkOk = true; render(); paintChecks() },
     e => { console.error(e); S.chkOk = false; render(); paintChecks() }));
@@ -512,7 +515,7 @@ function subscribeChecks() {
 // Tabs on top of the tasks page: the to-do list, then one checklist per shift with how much of it is done today.
 function ttabsHtml() {
   const t = ttab(), cnt = k => { const l = chkItems(k); return l.length ? ` <small>${l.filter(isChecked).length}/${l.length}</small>` : '' };
-  return `<div class="seg ttabs" role="group" aria-label="משימות וצ׳קליסטים"><button type="button" data-act="ttab" data-t="tasks" aria-pressed="${t === 'tasks'}">משימות</button>${SHIFTS.map(x => `<button type="button" data-act="ttab" data-t="${esc(x.k)}" aria-pressed="${t === x.k}">${esc(x.label)}${cnt(x.k)}</button>`).join('')}</div>`;
+  return `<div class="seg ttabs" role="group" aria-label="משימות וצ׳קליסטים"><button type="button" data-act="ttab" data-t="tasks" aria-pressed="${t === 'tasks'}">משימות</button>${SHIFTS.map(x => `<button type="button" data-act="ttab" data-t="${esc(x.k)}" aria-pressed="${t === x.k}">${esc(x.label)}${cnt(x.k)}</button>`).join('')}<button type="button" data-act="ttab" data-t="stats" aria-pressed="${t === 'stats'}">סטטיסטיקה</button></div>`;
 }
 function chkRow(c, i, n) {
   const on = isChecked(c), adm = isAdmin();
@@ -545,9 +548,10 @@ async function addCheck() {
 const chkFields = () => ({ doneBy: deleteField(), doneById: deleteField(), doneAt: deleteField() });
 async function tickCheck(id, on) {
   const c = S.checks.find(x => x.id === id); if (!c) return;
-  if (!on) return act(() => updateDoc(D('checks', id), chkFields()), 'הסימון בוטל');
-  await act(() => updateDoc(D('checks', id), { doneBy: S.me.name, doneById: S.me.id, doneAt: Date.now() }), `בוצע: ${c.text}`,
-    () => act(() => updateDoc(D('checks', id), chkFields()), 'הסימון בוטל'));
+  if (!on) return act(() => untickLogged('check', id, chkFields(), c.doneAt), 'הסימון בוטל');
+  const at = Date.now();
+  await act(() => tickLogged('check', id, c.text, { doneBy: S.me.name, doneById: S.me.id, doneAt: at }), `בוצע: ${c.text}`,
+    () => act(() => untickLogged('check', id, chkFields(), at), 'הסימון בוטל'));
 }
 // Swap with the neighbour above or below, in one write.
 async function moveCheck(id, dir) {
@@ -556,6 +560,124 @@ async function moveCheck(id, dir) {
   const bt = writeBatch(fs);
   l.forEach((x, j) => { const want = j === i ? i + dir + 1 : j === i + dir ? i + 1 : j + 1; if (x.sort !== want) bt.update(D('checks', x.id), { sort: want }) });
   await act(() => bt.commit());
+}
+
+/* ---------- stats: how many tasks and checklist items each person did ---------- */
+// Every tick of a task or a checklist item also writes one entry to `done` ({kind, ref, text, by, byId, at, month}), in the
+// same batch, and unticking removes it again. The items themselves keep only their latest tick, so without this a repeating
+// task done every day would count once. A task counts once per work day, however often it is ticked and unticked.
+// Shifts come from the shift plans (`plans`): who was put on which shift. Only days up to today count.
+// If the rules for `done` aren't deployed yet, ticks still work; they just aren't counted.
+const LOG = 'done';
+let logOk = true;
+const workDay = ms => dkey(new Date(ms - DAY_START * 3600e3));
+const logId = (ref, at) => `${ref}_${at}`;
+async function tickLogged(kind, id, text, fields) {
+  const col = kind === 'task' ? 'todos' : 'checks', at = fields.doneAt;
+  if (logOk) {
+    try {
+      const b = writeBatch(fs);
+      b.update(D(col, id), fields);
+      b.set(D(LOG, logId(id, at)), { kind, ref: id, text: String(text || '').slice(0, 200), by: S.me.name, byId: S.me.id, at, month: workDay(at).slice(0, 7) });
+      return await b.commit();
+    } catch (e) { if (e.code !== 'permission-denied') throw e; logOk = false; console.warn('stats log off', e) }
+  }
+  await updateDoc(D(col, id), fields);
+}
+// Unticking someone else's tick removes their entry too, so the numbers match what was really done.
+async function untickLogged(kind, id, fields, prevAt) {
+  const col = kind === 'task' ? 'todos' : 'checks';
+  if (logOk && prevAt) {
+    try { const b = writeBatch(fs); b.update(D(col, id), fields); b.delete(D(LOG, logId(id, prevAt))); return await b.commit() }
+    catch (e) { if (e.code !== 'permission-denied') throw e; console.warn('stats log', e) }
+  }
+  await updateDoc(D(col, id), fields);
+}
+const SPERIODS = { week: 'השבוע', month: 'החודש', last: 'חודש שעבר' };
+function periodRange(k, now = Date.now()) {
+  const t = parseKey(workDay(now));
+  if (k === 'week') return { from: dkey(weekStart(t)), to: dkey(t) };
+  if (k === 'last') { const s = new Date(t.getFullYear(), t.getMonth() - 1, 1); return { from: dkey(s), to: dkey(new Date(t.getFullYear(), t.getMonth(), 0)) } }
+  return { from: dkey(new Date(t.getFullYear(), t.getMonth(), 1)), to: dkey(t) };
+}
+// This month and last month cover all three periods (a week that started last month too).
+function subscribeStats() {
+  const t = parseKey(workDay(Date.now())), cur = dkey(t).slice(0, 7), prev = dkey(new Date(t.getFullYear(), t.getMonth() - 1, 1)).slice(0, 7);
+  const key = `${S.me.id}|${isAdmin()}|${cur}`; if (S.statSub === key) return;
+  S.statSub = key; S.done = {}; S.plans = {};
+  for (const m of [prev, cur]) {
+    const q = isAdmin() ? query(collection(fs, LOG), where('month', '==', m)) : query(collection(fs, LOG), where('byId', '==', S.me.id), where('month', '==', m));
+    unsubs.push(onSnapshot(q, s => { S.done[m] = s.docs.map(d => ({ id: d.id, ...d.data() })); S.statOk = true; render() }, e => { console.error(e); S.statOk = false; render() }));
+  }
+  for (let w = weekStart(new Date(t.getFullYear(), t.getMonth() - 1, 1)); w <= t; w = addDays(w, 7)) {
+    const wk = dkey(w);
+    unsubs.push(onSnapshot(D('plans', wk), s => { S.plans[wk] = s.exists() ? s.data() : null; render() }, e => console.error(e)));
+  }
+}
+// What was done: the entries in `done`, plus the latest tick still on each task and checklist item (from before
+// entries were kept). One per item per work day.
+function doneEntries() {
+  const out = new Map(), add = e => { if (!e.byId || !e.at) return; const k = e.ref + '|' + workDay(e.at); if (!out.has(k)) out.set(k, e) };
+  Object.values(S.done).flat().forEach(add);
+  const item = kind => t => t.doneById && t.doneAt && add({ kind, ref: t.id, text: t.text, by: t.doneBy, byId: t.doneById, at: t.doneAt });
+  [...S.todosRep, ...S.todosDone].filter(t => t.done).forEach(item('task'));
+  S.checks.forEach(item('check'));
+  return [...out.values()];
+}
+function statRows(k) {
+  const { from, to } = periodRange(k), rows = new Map();
+  const row = (id, name) => { let r = rows.get(id); if (!r) rows.set(id, r = { id, name: name || '', tasks: 0, checks: 0, shifts: 0, active: 0, days: new Set(), items: [] }); if (!r.name && name) r.name = name; return r };
+  for (const e of doneEntries()) {
+    const d = workDay(e.at); if (d < from || d > to) continue;
+    if (!isAdmin() && e.byId !== S.me.id) continue;
+    const r = row(e.byId, e.by); r[e.kind === 'check' ? 'checks' : 'tasks']++; r.days.add(d); r.items.push(e);
+  }
+  for (const [wk, plan] of Object.entries(S.plans)) {
+    if (!plan?.days) continue;
+    for (let i = 0; i < 7; i++) {
+      const d = dkey(addDays(parseKey(wk), i)); if (d < from || d > to) continue;
+      for (const sh of SHIFTS) for (const p of plan.days[i]?.[sh.k] || []) {
+        if (!p?.id || (!isAdmin() && p.id !== S.me.id)) continue;
+        const r = row(p.id, p.name); r.shifts++; if (r.days.has(d)) r.active++;
+      }
+    }
+  }
+  for (const r of rows.values()) {
+    const u = S.users.find(x => x.id === r.id); if (u) r.name = u.name; else if (r.id === S.me.id) r.name = S.me.name;
+    r.total = r.tasks + r.checks; r.rate = r.shifts ? r.total / r.shifts : null;
+    r.items.sort((a, b) => b.at - a.at);
+  }
+  // Most done per shift first; people who weren't on the plan in this period come last, by how much they did.
+  return [...rows.values()].filter(r => r.total || r.shifts)
+    .sort((a, b) => (b.rate !== null) - (a.rate !== null) || (b.rate ?? b.total) - (a.rate ?? a.total) || b.total - a.total || a.name.localeCompare(b.name, 'he'));
+}
+const fmt1 = n => n === null ? '–' : String(Math.round(n * 10) / 10);
+const pct = (a, b) => b ? Math.round(100 * a / b) + '%' : '–';
+const splitText = r => [r.tasks ? plural(r.tasks, 'משימה אחת', 'משימות') : '', r.checks ? plural(r.checks, 'פריט אחד בצ׳קליסט', 'פריטים בצ׳קליסט') : ''].filter(Boolean).join(', ');
+const itemLine = e => `<div class="row"><span class="nm" style="flex:1">${esc(e.text || '')}${e.kind === 'check' ? ' <span class="tag">צ׳קליסט</span>' : ''}</span><span class="un">${when(e.at)}</span></div>`;
+function renderStats(m) {
+  subscribeStats();
+  const k = SPERIODS[S.speriod] ? S.speriod : 'week', seg = `<div class="seg" role="group" aria-label="תקופה">${Object.entries(SPERIODS).map(([p, l]) => `<button type="button" data-act="speriod" data-p="${p}" aria-pressed="${k === p}">${l}</button>`).join('')}</div>`;
+  const head = `${ttabsHtml()}<h2>סטטיסטיקה</h2>`;
+  if (!S.statOk) { m.innerHTML = head + '<p class="mut small">הסטטיסטיקה עוד לא פעילה: מנהל צריך לעדכן את חוקי Firestore. הפרטים ב-README.</p>'; return }
+  const rows = statRows(k), how = `<p class="small mut">נספר כל סימון של משימה או של פריט בצ׳קליסט. משימה חוזרת נספרת פעם אחת בכל יום. המשמרות לפי סידור המשמרות, עד היום.</p>`;
+  if (!isAdmin()) {
+    const r = rows.find(x => x.id === S.me.id) || { total: 0, tasks: 0, checks: 0, shifts: 0, active: 0, rate: null, items: [] };
+    m.innerHTML = `${head}<p class="mut">כמה עשית ${SPERIODS[k]}.</p>${seg}
+    <div class="card hot"><div class="stats3"><div><b>${r.total}</b><span>ביצעת</span></div><div><b>${r.shifts}</b><span>משמרות</span></div><div><b>${fmt1(r.rate)}</b><span>למשמרת</span></div></div>
+    ${r.total ? `<p class="small mut" style="margin:10px 0 0">${splitText(r)}${r.shifts ? ` · סימנת משהו ב-${r.active} מתוך ${r.shifts} משמרות (${pct(r.active, r.shifts)})` : ''}</p>` : `<p class="small mut" style="margin:10px 0 0">עוד לא סימנת משימות ${SPERIODS[k]}.</p>`}</div>
+    ${r.items.length ? `<div class="sec"><h3>מה עשית</h3>${r.items.slice(0, 30).map(itemLine).join('')}</div>` : ''}${how}`;
+    return;
+  }
+  const team = rows.reduce((a, r) => (a.total += r.total, a.shifts += r.shifts, a), { total: 0, shifts: 0 }), max = Math.max(0, ...rows.map(r => r.rate || 0));
+  const card = (r, i) => `<details class="card srow" data-open="st-${esc(r.id)}"${S.open['st-' + r.id] ? ' open' : ''}><summary><span class="sn">${r.rate !== null ? i + 1 + '. ' : ''}${esc(r.name || 'עובד שהוסר')}</span>${i === 0 && r.rate ? ' <span class="badge">מקום ראשון</span>' : ''}<span class="sv">${r.rate !== null ? fmt1(r.rate) + ' למשמרת' : 'לא בסידור'}</span></summary>
+    ${r.rate !== null ? `<div class="bar" aria-hidden="true"><i style="width:${max ? Math.round(100 * r.rate / max) : 0}%"></i></div>` : ''}
+    <div class="small">${plural(r.total, 'ביצוע אחד', 'ביצועים')} · ${plural(r.shifts, 'משמרת אחת', 'משמרות')}${r.shifts ? ` · סימונים ב-${r.active} מתוך ${r.shifts} משמרות (${pct(r.active, r.shifts)})` : ''} · ${pct(r.total, team.total)} מכל מה שהצוות עשה</div>
+    ${r.total ? `<div class="un">${splitText(r)}</div>` : ''}
+    ${r.items.length ? `<div class="sec">${r.items.slice(0, 15).map(itemLine).join('')}</div>` : ''}</details>`;
+  m.innerHTML = `${head}<p class="mut">מי עשה כמה ${SPERIODS[k]}, ומי עשה הכי הרבה ביחס למשמרות שלו.</p>${seg}
+  ${rows.length ? `<div class="card"><div class="stats3"><div><b>${team.total}</b><span>ביצועים</span></div><div><b>${team.shifts}</b><span>משמרות</span></div><div><b>${fmt1(team.shifts ? team.total / team.shifts : null)}</b><span>למשמרת</span></div></div></div>
+  ${rows.map(card).join('')}` : `<div class="empty"><h2>אין עדיין נתונים ${SPERIODS[k]}</h2><p>כשמישהו יסמן משימה או פריט בצ׳קליסט, זה יופיע כאן.</p></div>`}${how}`;
 }
 
 /* ---------- render ---------- */
@@ -966,11 +1088,12 @@ main.addEventListener('click', async e => {
   else if (a === 'ntfyTest') { b.disabled = true; const ok = await pushNtfy('בדיקה מ' + (CONFIG.title || 'האפליקציה'), 'ככה תיראה התראה על רשימה חדשה מהצוות.'); b.disabled = false; toast(ok ? 'נשלחה התראת בדיקה' : 'השליחה ל-ntfy נכשלה. בדקו את החיבור.') }
   else if (a === 'trep') { S.trep = b.dataset.r; b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)) }
   else if (a === 'ttab') { S.ttab = b.dataset.t; ls.set('po.ttab', S.ttab); render(true) }
+  else if (a === 'speriod') { S.speriod = b.dataset.p; render(true) }
   else if (a === 'cdone' || a === 'cundo') await tickCheck(b.dataset.id, a === 'cdone');
   else if (a === 'cup' || a === 'cdown') await moveCheck(b.dataset.id, a === 'cup' ? -1 : 1);
   else if (a === 'cdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('checks', b.dataset.id)), 'הפריט נמחק') }
   else if (a === 'tdone') await doneTodo(b.dataset.id);
-  else if (a === 'tundo') await act(() => updateDoc(D('todos', b.dataset.id), undoneFields()), 'חזר לרשימה');
+  else if (a === 'tundo') await act(() => untickLogged('task', b.dataset.id, undoneFields(), todoById(b.dataset.id)?.doneAt), 'חזר לרשימה');
   else if (a === 'tdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('todos', b.dataset.id)), 'המשימה נמחקה') }
   else if (a === 'tclear') {
     if (!arm(b, 'למחוק הכל?')) return; const ids = S.todosDone.filter(t => !REPEAT[t.repeat]).map(t => t.id); if (!ids.length) return;
