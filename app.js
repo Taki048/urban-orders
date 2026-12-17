@@ -53,7 +53,7 @@ const S = {
   vendors: [], products: [], orders: [], users: [], sends: [],
   vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}),
   filter: '', open: {}, pending: false, setup: false, err: '', hv: '',
-  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
+  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', reqs: [], reqsDone: [], reqOk: true, week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
 };
 const isAdmin = () => S.me?.role === 'admin';
 const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note) };
@@ -135,6 +135,7 @@ function subscribe() {
   unsubs.push(onSnapshot(D('settings', 'alerts'), s => { S.ntfy = s.exists() ? String(s.data().ntfy || '') : ''; S.ntfyOk = true; render() }, e => { console.error(e); S.ntfy = ''; S.ntfyOk = false; render() }));
   unsubs.push(live(query(collection(fs, 'products'), orderBy('sort')), 'products'));
   subscribeTodos();
+  subscribeReqs();
   if (isAdmin()) {
     unsubs.push(onSnapshot(query(collection(fs, 'orders'), where('status', '==', 'open')), s => { S.orders = s.docs.map(d => ({ id: d.id, ...d.data() })); banner(''); render(); alertNew(s) }, fail));
     startAlerts();
@@ -160,7 +161,7 @@ async function logout(msg) {
   stopAll();
   try { if (uid) await deleteDoc(D('sessions', uid)) } catch { }
   setBadge(0);
-  Object.assign(S, { ntfy: '', todos: [], todosDone: [], todosRep: [], me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
+  Object.assign(S, { ntfy: '', todos: [], todosDone: [], todosRep: [], reqs: [], reqsDone: [], me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
   location.hash = ''; render(true); if (msg) toast(msg);
 }
 
@@ -197,13 +198,13 @@ function alertNew(snap) {
   else if (!S.ntfy) notify(title, body);  // with an ntfy channel, ntfy already alerts the phone
 }
 const plainItems = items => (items || []).map(i => `${i.name} ${fmt(+i.qty || 0)}`).join(', ');
-async function notify(title, body) {
+async function notify(title, body, view = 'totals', tag = 'new-order') {
   if (!canNotify() || Notification.permission !== 'granted') return;
-  const opts = { body, tag: 'new-order', renotify: true, icon: 'icon-192.png', lang: 'he', dir: 'rtl', data: { url: URL_APP + '#totals' } };
+  const opts = { body, tag, renotify: true, icon: 'icon-192.png', lang: 'he', dir: 'rtl', data: { url: URL_APP + '#' + view } };
   try {
     const r = swReg || ('serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : null);
     if (r) return await r.showNotification(title, opts);
-    const n = new Notification(title, opts); n.onclick = () => { focus(); location.hash = '#totals'; n.close() };
+    const n = new Notification(title, opts); n.onclick = () => { focus(); location.hash = '#' + view; n.close() };
   } catch (e) { console.error(e) }
 }
 function setBadge(n) {
@@ -234,10 +235,10 @@ function notifyCard() {
 // signed-in team members, and anyone who knows it can read the alerts, so it is long and random. A manager can replace it.
 const NTFY = (CONFIG.ntfyServer || 'https://ntfy.sh').replace(/\/$/, '');
 const NTFY_APPS = { android: 'https://play.google.com/store/apps/details?id=io.heckel.ntfy', ios: 'https://apps.apple.com/app/ntfy/id1625396347' };
-function pushNtfy(title, message) {
+function pushNtfy(title, message, { tags = ['shopping_cart'], view = 'totals' } = {}) {
   if (!S.ntfy) return Promise.resolve(false);
   // JSON to the server root; a plain string body keeps it a simple request (no CORS preflight). Never blocks the order.
-  return fetch(NTFY + '/', { method: 'POST', keepalive: true, body: JSON.stringify({ topic: S.ntfy, title, message: message.slice(0, 3000), tags: ['shopping_cart'], click: URL_APP + '#totals' }) })
+  return fetch(NTFY + '/', { method: 'POST', keepalive: true, body: JSON.stringify({ topic: S.ntfy, title, message: message.slice(0, 3000), tags, click: URL_APP + '#' + view }) })
     .then(r => r.ok, e => { console.error(e); return false });
 }
 const newTopic = () => 'urban-' + rid() + rid();
@@ -329,6 +330,84 @@ async function doneTodo(id) {
   await act(() => updateDoc(D('todos', id), { done: true, doneBy: S.me.name, doneById: S.me.id, doneAt: Date.now() }), `בוצע: ${t.text}`, () => act(() => updateDoc(D('todos', id), undoneFields()), 'חזר לרשימה'));
 }
 
+/* ---------- requests: what someone on the crew needs from a manager ---------- */
+// Not supplier orders: work things a person needs, like a new sink strainer or a knife. Anyone writes one line and
+// sends it; managers see every open request in one list and tick it when it's handled (with undo). Crew see only
+// their own requests and whether a manager handled them, and can delete one until it's handled.
+// Managers hear about new requests like new lists: a message on screen, a phone notification when the app is in the
+// background, and an ntfy alert on a closed phone once there is a channel.
+// Own error handlers: if the new rules aren't deployed yet, only this page is off (nobody gets logged out).
+const REQ_MAX = 200;
+let knownReq = null;
+function subscribeReqs() {
+  knownReq = null;
+  const off = e => { console.error(e); S.reqOk = false; render(); paintReqs() };
+  const on = (q, key, f, after) => unsubs.push(onSnapshot(q, s => { S[key] = f(s.docs.map(d => ({ id: d.id, ...d.data() }))); S.reqOk = true; render(); paintReqs(); if (after) after(s) }, off));
+  if (isAdmin()) {
+    on(query(collection(fs, 'requests'), where('status', '==', 'open')), 'reqs', x => x, alertReq);
+    on(query(collection(fs, 'requests'), orderBy('doneAt', 'desc'), limit(30)), 'reqsDone', l => l.filter(r => r.status === 'done'));
+  } else on(query(collection(fs, 'requests'), where('byId', '==', S.me.id)), 'reqs', x => x);
+}
+// Open requests first (oldest on top, so nothing waits at the bottom), then the latest 30 handled ones.
+function reqLists() {
+  const seen = new Set(), all = [...S.reqs, ...(isAdmin() ? S.reqsDone : [])].filter(r => !seen.has(r.id) && seen.add(r.id));
+  const open = all.filter(r => r.status !== 'done').sort((a, b) => (a.created || 0) - (b.created || 0));
+  const done = all.filter(r => r.status === 'done').sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0)).slice(0, 30);
+  return { open, done };
+}
+const openReqCount = () => isAdmin() ? reqLists().open.length : 0;
+const reqById = id => S.reqs.find(r => r.id === id) || S.reqsDone.find(r => r.id === id);
+// A request is "new" by id; one that comes back after an undo is already known, so it doesn't alert twice.
+function alertReq(snap) {
+  const ids = snap.docs.map(d => d.id);
+  if (!knownReq) { knownReq = new Set(ids); return }
+  const fresh = snap.docChanges().filter(c => c.type === 'added' && !knownReq.has(c.doc.id) && !c.doc.metadata.hasPendingWrites).map(c => c.doc.data()).filter(r => r.byId !== S.me?.id);
+  ids.forEach(i => knownReq.add(i));
+  if (!fresh.length) return;
+  const one = fresh.length === 1, title = one ? `בקשה מ${fresh[0].by || 'הצוות'}` : `${fresh.length} בקשות חדשות מהצוות`;
+  const body = fresh.map(r => (one ? '' : `${r.by || ''}: `) + r.text).join('\n');
+  const undoShowing = toastEl.classList.contains('show') && toastEl.querySelector('button');
+  if (document.visibilityState === 'visible') { if (!undoShowing) toast(one ? `${fresh[0].by || 'מישהו'} ביקש/ה: ${fresh[0].text}` : title) }
+  else if (!S.ntfy) notify(title, body, 'requests', 'new-request');
+}
+function reqRow(r) {
+  const adm = isAdmin(), done = r.status === 'done', mine = r.byId === S.me?.id;
+  const who = adm || !mine ? `${esc(r.by || '')} · ` : '';
+  const meta = done ? `${adm ? who : ''}טופל${r.doneBy ? ' ע״י ' + esc(r.doneBy) : ''} · ${when(r.doneAt)}` : `${who}${when(r.created)}${adm ? '' : ' · מחכה למנהל'}`;
+  // Crew can't tick a request, so their open ones show no empty box to tap; handled ones show the tick.
+  const body = `${adm || done ? '<span class="box"></span>' : ''}<span><span class="nm">${esc(r.text)}</span><span class="un tmeta">${meta}</span></span>`;
+  const main = adm ? `<button class="tick" data-act="${done ? 'rundo' : 'rdone'}" data-id="${esc(r.id)}" aria-pressed="${done}" aria-label="${done ? 'להחזיר לפתוחות' : 'סימון שטופל'}: ${esc(r.text)}">${body}</button>` : `<div class="tick">${body}</div>`;
+  const del = adm || (mine && !done) ? `<button class="mini danger" data-act="rdel" data-id="${esc(r.id)}" aria-label="מחיקת ${esc(r.text)}">×</button>` : '';
+  return `<div class="row todo req${done ? ' on' : ''}">${main}${del}</div>`;
+}
+// Only the lists are redrawn, so a live change never wipes what someone is typing.
+function paintReqs() {
+  const el = document.getElementById('rlist'); if (!el) return;
+  if (!S.reqOk) { el.innerHTML = '<p class="mut small">הבקשות למנהל עוד לא פעילות: מנהל צריך לעדכן את חוקי Firestore. הפרטים ב-README.</p>'; return }
+  const { open, done } = reqLists(), adm = isAdmin();
+  el.innerHTML = (open.length ? open.map(reqRow).join('')
+    : `<div class="empty"><h2>אין בקשות פתוחות</h2><p>${adm ? 'כשמישהו מהצוות יבקש משהו, זה יופיע כאן.' : 'צריך משהו לעבודה? כותבים למעלה ושולחים.'}</p></div>`)
+    + (done.length ? `<div class="sec"><div class="chead"><h3 style="font-size:13px;color:var(--g11)">טופל לאחרונה</h3>${adm ? '<button class="mini danger" data-act="rclear">מחיקת מה שטופל</button>' : ''}</div>${done.map(reqRow).join('')}</div>` : '');
+}
+function renderReqs(m) {
+  m.innerHTML = `<h2>בקשות למנהל</h2><p class="mut">${isAdmin() ? 'מה הצוות צריך לעבודה: ציוד, כלים, כל מה שחסר. מסמנים כשזה טופל, ומי שביקש רואה את זה.' : 'חסר לך משהו לעבודה? רשת לכיור, סכין, כפפות. כותבים שורה, והמנהלים רואים אותה.'}</p>
+  <form id="rF"><div class="addx"><input id="rn" maxlength="${REQ_MAX}" placeholder="למשל: רשת חדשה לכיור" aria-label="מה צריך" autocomplete="off"><button class="btn">שליחה</button></div></form>
+  <div id="rlist" style="margin-top:12px"></div>`;
+  paintReqs();
+}
+async function addReq() {
+  const i = $('#rn'), text = i.value.trim().slice(0, REQ_MAX); if (!text) return;
+  i.value = '';
+  const ok = await act(() => setDoc(doc(collection(fs, 'requests')), { text, by: S.me.name, byId: S.me.id, created: Date.now(), status: 'open' }), isAdmin() ? 'הבקשה נוספה' : 'נשלח למנהלים');
+  if (!ok) { if (!i.value) i.value = text; return }
+  if (!isAdmin()) pushNtfy(`בקשה מ${S.me.name}`, text, { tags: ['wrench'], view: 'requests' });
+}
+const reopenFields = () => ({ status: 'open', doneBy: deleteField(), doneAt: deleteField() });
+async function doneReq(id) {
+  const r = reqById(id); if (!r) return;
+  await act(() => updateDoc(D('requests', id), { status: 'done', doneBy: S.me.name, doneAt: Date.now() }), `טופל: ${r.text}`, () => act(() => updateDoc(D('requests', id), reopenFields()), 'חזר לפתוחות'));
+}
+
 /* ---------- render ---------- */
 function banner(t) { $('#banner').innerHTML = t ? `<div class="banner">${esc(t)}</div>` : '' }
 function focusedInput() { const a = document.activeElement; return a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && $('#main').contains(a) }
@@ -340,13 +419,14 @@ function render(force) {
   const ready = S.state === 'ready';
   me.hidden = !ready; if (ready) me.textContent = S.me.name + ' · יציאה';
   nav.hidden = !ready;
-  let v = S.view; if (!isAdmin() && !['order', 'tasks', 'shifts'].includes(v)) v = 'order';
+  let v = S.view; if (!isAdmin() && !['order', 'tasks', 'requests', 'shifts'].includes(v)) v = 'order';
   const n = isAdmin() ? new Set(openOrders().map(o => o.vendorId)).size : 0;
   nav.querySelectorAll('a').forEach(a => {
     a.hidden = a.hasAttribute('data-adm') && !isAdmin();
     a.toggleAttribute('aria-current', a.dataset.v === v);
     if (a.dataset.v === 'totals') a.innerHTML = 'להזמנה' + (n ? `<span class="n">${n}</span>` : '');
     if (a.dataset.v === 'tasks') { const k = openTodoCount(); a.innerHTML = 'משימות' + (k ? `<span class="n">${k}</span>` : '') }
+    if (a.dataset.v === 'requests') { const k = openReqCount(); a.innerHTML = 'בקשות' + (k ? `<span class="n">${k}</span>` : '') }
   });
   const oo = openOrders().length;
   $('#sub').textContent = !ready ? 'מסמנים מה חסר, והכל מצטבר לרשימה אחת לכל ספק.'
@@ -360,6 +440,7 @@ function render(force) {
   else if (v === 'order') renderOrder(m);
   else if (v === 'totals') renderTotals(m);
   else if (v === 'tasks') renderTasks(m);
+  else if (v === 'requests') renderReqs(m);
   else if (v === 'shifts') renderShifts(m);
   else if (v === 'history') renderHistory(m);
   else renderManage(m);
@@ -685,6 +766,13 @@ main.addEventListener('click', async e => {
     if (!arm(b, 'למחוק הכל?')) return; const ids = S.todosDone.filter(t => !REPEAT[t.repeat]).map(t => t.id); if (!ids.length) return;
     await act(async () => { const bt = writeBatch(fs); ids.forEach(id => bt.delete(D('todos', id))); await bt.commit() }, plural(ids.length, 'משימה אחת נמחקה', 'משימות נמחקו'));
   }
+  else if (a === 'rdone') await doneReq(b.dataset.id);
+  else if (a === 'rundo') await act(() => updateDoc(D('requests', b.dataset.id), reopenFields()), 'חזר לפתוחות');
+  else if (a === 'rdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('requests', b.dataset.id)), 'הבקשה נמחקה') }
+  else if (a === 'rclear') {
+    if (!arm(b, 'למחוק הכל?')) return; const ids = S.reqsDone.map(r => r.id); if (!ids.length) return;
+    await act(async () => { const bt = writeBatch(fs); ids.forEach(id => bt.delete(D('requests', id))); await bt.commit() }, plural(ids.length, 'בקשה אחת נמחקה', 'בקשות נמחקו'));
+  }
   else if (a === 'mtab') { S.mtab = b.dataset.t; render(true) }
   else if (a === 'stab') { S.stab = b.dataset.t; render(true) }
   else if (a === 'send') {
@@ -773,6 +861,7 @@ main.addEventListener('submit', async e => {
     catch (e2) { console.error(e2); toast(e2.code === 'permission-denied' ? 'האפליקציה כבר הוגדרה. בקשו ממנהל להוסיף אתכם.' : errMsg(e2)) }
   }
   else if (f.id === 'tF') await addTodo();
+  else if (f.id === 'rF') await addReq();
   else if (f.id === 'xF') {
     const n = $('#xn').value.trim(); if (!n) return;
     const q = parseFloat($('#xq').value.replace(',', '.')) || 1;
@@ -824,6 +913,6 @@ $('#sendBtn').addEventListener('click', sendList);
 $('#clearBtn').addEventListener('click', e => { if (!arm(e.currentTarget)) return; delete S.cart[S.vid]; delete S.extra[S.vid]; delete S.note[S.vid]; saveDraft(); render(true) });
 $('#me').addEventListener('click', e => { if (arm(e.currentTarget, 'לחצו שוב ליציאה')) logout() });
 
-function route() { const h = location.hash.slice(1); S.view = ['order', 'totals', 'tasks', 'shifts', 'history', 'manage'].includes(h) ? h : 'order'; render(true); scrollTo(0, 0) }
+function route() { const h = location.hash.slice(1); S.view = ['order', 'totals', 'tasks', 'requests', 'shifts', 'history', 'manage'].includes(h) ? h : 'order'; render(true); scrollTo(0, 0) }
 addEventListener('hashchange', route);
 route();

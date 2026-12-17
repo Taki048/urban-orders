@@ -3,7 +3,8 @@ rules_version = '2';
 //  - Anyone opening the site gets an anonymous Firebase sign-in, but sees nothing until they enter a valid PIN.
 //  - A user's document id is their 4-6 digit PIN (or p-... for someone added without one). Logging in writes /sessions/{uid} = {pin}.
 //  - Crew: read vendors/products, create their own lists, see and delete their own open lists,
-//    send their own availability, read published shift plans, and read, add and tick off team tasks.
+//    send their own availability, read published shift plans, read, add and tick off team tasks,
+//    and send managers requests for things they need (seeing only their own).
 //  - Managers (role 'admin'): everything, including the team and all lists.
 //  - The very first manager is created once through /meta/setup; after that only managers add people.
 service cloud.firestore {
@@ -116,6 +117,22 @@ service cloud.firestore {
           || (request.resource.data.done == false
              && !request.resource.data.keys().hasAny(['doneBy', 'doneById', 'doneAt']))));
       allow delete: if admin() || (member() && resource.data.byId == me().id);
+    }
+
+    // Requests to managers: things someone on the crew needs for work, like a knife or a sink strainer.
+    // Anyone on the team sends one in their own name; crew see and delete only their own, and only while it's open.
+    // Managers see all of them and mark them handled.
+    match /requests/{id} {
+      allow read: if admin() || (member() && resource.data.byId == me().id);
+      allow create: if member()
+        && request.resource.data.keys().hasOnly(['text', 'by', 'byId', 'created', 'status'])
+        && request.resource.data.byId == me().id
+        && request.resource.data.status == 'open'
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 200;
+      allow update: if admin();
+      allow delete: if admin()
+        || (member() && resource.data.byId == me().id && resource.data.status == 'open');
     }
 
     // Shift plans: managers build them, everyone reads.

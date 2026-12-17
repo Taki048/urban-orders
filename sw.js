@@ -1,4 +1,4 @@
-// Service worker: only shows new-order notifications for managers and opens the app when one is tapped.
+// Service worker: only shows notifications for managers (new lists and requests) and opens the app when one is tapped.
 // It caches nothing, so the site still always loads fresh from GitHub Pages.
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
