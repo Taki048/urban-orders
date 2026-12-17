@@ -6,7 +6,7 @@ A mobile web app for the bar crew to order produce and handle shifts.
 - **Everyone**: "משימות" is a shared to-do list. Anyone on the team sees what needs doing, ticks an item when it's done (with undo), and adds items of their own, once or repeating every day, week or month. Managers can delete any task and clear the done ones; others can delete only what they added.
 - **Managers**: see every open list added up per vendor, send it on WhatsApp or SMS with one tap (each vendor has its own message), and the list moves into the order history. Build the weekly shift plan from everyone's availability and send it to the team. Manage vendors, products and the team.
 
-Requests ("בקשות"): someone on the crew writes what they need for work that isn't a supplier order, like a new sink strainer or a knife. Managers see all open requests in one list, tick each one when it's handled, and the person who asked sees that it was handled.
+The board ("לוח") has three parts. **בריף**: managers write what the team needs to know for the shift, and everyone sees the latest one on top. **הודעות**: anyone writes a short message the whole team sees. **חוסרים**: someone on the crew writes what they need for work that isn't a supplier order, like a new sink strainer or a knife; managers see all open ones in one list, tick each one when it's handled, and the person who asked sees that.
 
 Static site on GitHub Pages; data lives in Firebase (Firestore + anonymous auth), project `urban-orders-e992`.
 
@@ -34,11 +34,15 @@ The to-do list lives in Firestore (`todos`). Deploy the rules once after merging
 
 A repeating task stays on the list: ticked, it counts as done for that day, week (from Sunday) or month, and comes back by itself when the next one starts. The day turns over at 5 AM, so a task ticked at closing still counts for that night; change `dayStartHour` in `config.js` to move it. "מחיקת מה שבוצע" never deletes repeating tasks; delete one with its ×.
 
-## Requests to managers
+## The board
 
-Requests live in Firestore (`requests`). Deploy the rules once after merging, or the "בקשות" page says it isn't on yet: `npx firebase-tools deploy --only firestore:rules`.
+Briefs, messages and shortages live in Firestore (`briefs`, `messages`, `requests`). Deploy the rules once after merging, or the "לוח" page says each part isn't on yet: `npx firebase-tools deploy --only firestore:rules`.
 
-Crew see only their own requests: open ones say they're waiting for a manager, and handled ones say who handled them and when. They can delete a request until it's handled. Managers see every open request (oldest first, with the count on the menu), tick one when it's handled (with undo), delete any, and clear the handled ones. A new request alerts managers the same way a new list does (below), and opens "בקשות" when tapped.
+- **בריף**: only managers write it. The newest brief stands on top for everyone, with the previous ones under it (the latest 20 are kept on screen). Managers delete briefs.
+- **הודעות**: anyone writes, everyone sees the latest 60. People delete their own messages; managers delete any.
+- **חוסרים**: crew see only their own: open ones say they're waiting for a manager, handled ones say who handled them and when. They can delete one until it's handled. Managers see every open one (oldest first), tick it when it's handled (with undo), delete any, and clear the handled ones. A new one alerts managers the same way a new list does (below), and opens "חוסרים" when tapped.
+
+The number on "לוח" counts briefs and messages from others that you haven't opened yet (from the last two days, remembered per phone), plus open shortages for managers. Someone who has the app open on another page gets a short message on screen when a new brief or message comes in.
 
 ## Alerts for managers
 

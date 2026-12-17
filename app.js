@@ -53,7 +53,7 @@ const S = {
   vendors: [], products: [], orders: [], users: [], sends: [],
   vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}),
   filter: '', open: {}, pending: false, setup: false, err: '', hv: '',
-  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', reqs: [], reqsDone: [], reqOk: true, week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
+  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', reqs: [], reqsDone: [], reqOk: true, posts: { brief: [], msg: [] }, boardOk: { brief: true, msg: true }, btab: 'brief', seen: ls.get('po.seen', {}), week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
 };
 const isAdmin = () => S.me?.role === 'admin';
 const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note) };
@@ -136,6 +136,7 @@ function subscribe() {
   unsubs.push(live(query(collection(fs, 'products'), orderBy('sort')), 'products'));
   subscribeTodos();
   subscribeReqs();
+  subscribeBoard();
   if (isAdmin()) {
     unsubs.push(onSnapshot(query(collection(fs, 'orders'), where('status', '==', 'open')), s => { S.orders = s.docs.map(d => ({ id: d.id, ...d.data() })); banner(''); render(); alertNew(s) }, fail));
     startAlerts();
@@ -161,7 +162,7 @@ async function logout(msg) {
   stopAll();
   try { if (uid) await deleteDoc(D('sessions', uid)) } catch { }
   setBadge(0);
-  Object.assign(S, { ntfy: '', todos: [], todosDone: [], todosRep: [], reqs: [], reqsDone: [], me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
+  Object.assign(S, { ntfy: '', todos: [], todosDone: [], todosRep: [], reqs: [], reqsDone: [], posts: { brief: [], msg: [] }, me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
   location.hash = ''; render(true); if (msg) toast(msg);
 }
 
@@ -330,8 +331,8 @@ async function doneTodo(id) {
   await act(() => updateDoc(D('todos', id), { done: true, doneBy: S.me.name, doneById: S.me.id, doneAt: Date.now() }), `בוצע: ${t.text}`, () => act(() => updateDoc(D('todos', id), undoneFields()), 'חזר לרשימה'));
 }
 
-/* ---------- requests: what someone on the crew needs from a manager ---------- */
-// Not supplier orders: work things a person needs, like a new sink strainer or a knife. Anyone writes one line and
+/* ---------- shortages: what someone on the crew needs from a manager ("חוסרים" on the board) ---------- */
+// Kept in `requests`. Not supplier orders: work things a person needs, like a new sink strainer or a knife. Anyone writes one line and
 // sends it; managers see every open request in one list and tick it when it's handled (with undo). Crew see only
 // their own requests and whether a manager handled them, and can delete one until it's handled.
 // Managers hear about new requests like new lists: a message on screen, a phone notification when the app is in the
@@ -341,8 +342,8 @@ const REQ_MAX = 200;
 let knownReq = null;
 function subscribeReqs() {
   knownReq = null;
-  const off = e => { console.error(e); S.reqOk = false; render(); paintReqs() };
-  const on = (q, key, f, after) => unsubs.push(onSnapshot(q, s => { S[key] = f(s.docs.map(d => ({ id: d.id, ...d.data() }))); S.reqOk = true; render(); paintReqs(); if (after) after(s) }, off));
+  const off = e => { console.error(e); S.reqOk = false; render(); paintBoard() };
+  const on = (q, key, f, after) => unsubs.push(onSnapshot(q, s => { S[key] = f(s.docs.map(d => ({ id: d.id, ...d.data() }))); S.reqOk = true; render(); paintBoard(); if (after) after(s) }, off));
   if (isAdmin()) {
     on(query(collection(fs, 'requests'), where('status', '==', 'open')), 'reqs', x => x, alertReq);
     on(query(collection(fs, 'requests'), orderBy('doneAt', 'desc'), limit(30)), 'reqsDone', l => l.filter(r => r.status === 'done'));
@@ -368,7 +369,7 @@ function alertReq(snap) {
   const body = fresh.map(r => (one ? '' : `${r.by || ''}: `) + r.text).join('\n');
   const undoShowing = toastEl.classList.contains('show') && toastEl.querySelector('button');
   if (document.visibilityState === 'visible') { if (!undoShowing) toast(one ? `${fresh[0].by || 'מישהו'} ביקש/ה: ${fresh[0].text}` : title) }
-  else if (!S.ntfy) notify(title, body, 'requests', 'new-request');
+  else if (!S.ntfy) notify(title, body, 'board/need', 'new-request');
 }
 function reqRow(r) {
   const adm = isAdmin(), done = r.status === 'done', mine = r.byId === S.me?.id;
@@ -380,32 +381,112 @@ function reqRow(r) {
   const del = adm || (mine && !done) ? `<button class="mini danger" data-act="rdel" data-id="${esc(r.id)}" aria-label="מחיקת ${esc(r.text)}">×</button>` : '';
   return `<div class="row todo req${done ? ' on' : ''}">${main}${del}</div>`;
 }
-// Only the lists are redrawn, so a live change never wipes what someone is typing.
-function paintReqs() {
-  const el = document.getElementById('rlist'); if (!el) return;
-  if (!S.reqOk) { el.innerHTML = '<p class="mut small">הבקשות למנהל עוד לא פעילות: מנהל צריך לעדכן את חוקי Firestore. הפרטים ב-README.</p>'; return }
+function paintReqs(el) {
+  if (!S.reqOk) { el.innerHTML = '<p class="mut small">החוסרים עוד לא פעילים: מנהל צריך לעדכן את חוקי Firestore. הפרטים ב-README.</p>'; return }
   const { open, done } = reqLists(), adm = isAdmin();
   el.innerHTML = (open.length ? open.map(reqRow).join('')
-    : `<div class="empty"><h2>אין בקשות פתוחות</h2><p>${adm ? 'כשמישהו מהצוות יבקש משהו, זה יופיע כאן.' : 'צריך משהו לעבודה? כותבים למעלה ושולחים.'}</p></div>`)
+    : `<div class="empty"><h2>אין חוסרים פתוחים</h2><p>${adm ? 'כשמישהו מהצוות יבקש משהו, זה יופיע כאן.' : 'צריך משהו לעבודה? כותבים למעלה ושולחים.'}</p></div>`)
     + (done.length ? `<div class="sec"><div class="chead"><h3 style="font-size:13px;color:var(--g11)">טופל לאחרונה</h3>${adm ? '<button class="mini danger" data-act="rclear">מחיקת מה שטופל</button>' : ''}</div>${done.map(reqRow).join('')}</div>` : '');
-}
-function renderReqs(m) {
-  m.innerHTML = `<h2>בקשות למנהל</h2><p class="mut">${isAdmin() ? 'מה הצוות צריך לעבודה: ציוד, כלים, כל מה שחסר. מסמנים כשזה טופל, ומי שביקש רואה את זה.' : 'חסר לך משהו לעבודה? רשת לכיור, סכין, כפפות. כותבים שורה, והמנהלים רואים אותה.'}</p>
-  <form id="rF"><div class="addx"><input id="rn" maxlength="${REQ_MAX}" placeholder="למשל: רשת חדשה לכיור" aria-label="מה צריך" autocomplete="off"><button class="btn">שליחה</button></div></form>
-  <div id="rlist" style="margin-top:12px"></div>`;
-  paintReqs();
 }
 async function addReq() {
   const i = $('#rn'), text = i.value.trim().slice(0, REQ_MAX); if (!text) return;
   i.value = '';
   const ok = await act(() => setDoc(doc(collection(fs, 'requests')), { text, by: S.me.name, byId: S.me.id, created: Date.now(), status: 'open' }), isAdmin() ? 'הבקשה נוספה' : 'נשלח למנהלים');
   if (!ok) { if (!i.value) i.value = text; return }
-  if (!isAdmin()) pushNtfy(`בקשה מ${S.me.name}`, text, { tags: ['wrench'], view: 'requests' });
+  if (!isAdmin()) pushNtfy(`בקשה מ${S.me.name}`, text, { tags: ['wrench'], view: 'board/need' });
 }
 const reopenFields = () => ({ status: 'open', doneBy: deleteField(), doneAt: deleteField() });
 async function doneReq(id) {
   const r = reqById(id); if (!r) return;
   await act(() => updateDoc(D('requests', id), { status: 'done', doneBy: S.me.name, doneAt: Date.now() }), `טופל: ${r.text}`, () => act(() => updateDoc(D('requests', id), reopenFields()), 'חזר לפתוחות'));
+}
+
+/* ---------- board ("לוח"): the shift brief, team messages and shortages in one tab ---------- */
+// - בריף: managers post the brief for the shift and everyone reads it; the newest one stands on top.
+// - הודעות: anyone on the team writes a short message everyone sees; people delete their own, managers any.
+// - חוסרים: the shortages above, from the crew to managers.
+// The menu count is briefs and messages you haven't opened yet (kept per phone, only from the last 2 days),
+// plus open shortages for managers. Each part has its own error handler, so until the rules are deployed only it is off.
+const BTABS = { brief: 'בריף', msg: 'הודעות', need: 'חוסרים' };
+const POST_MAX = { brief: 2000, msg: 500 };
+const POST_COL = { brief: 'briefs', msg: 'messages' };
+const POST_LIMIT = { brief: 20, msg: 60 };
+let knownPost = {};
+function subscribeBoard() {
+  knownPost = {};
+  for (const k of ['brief', 'msg']) {
+    unsubs.push(onSnapshot(query(collection(fs, POST_COL[k]), orderBy('created', 'desc'), limit(POST_LIMIT[k])), s => {
+      S.posts[k] = s.docs.map(d => ({ id: d.id, ...d.data() })); S.boardOk[k] = true; alertPost(k, s); render(); paintBoard();
+    }, e => { console.error(e); S.boardOk[k] = false; render(); paintBoard() }));
+  }
+}
+const viewing = k => S.view === 'board' && S.btab === k && S.state === 'ready' && document.visibilityState === 'visible';
+// A message on screen for a new brief or message from someone else, unless you're already looking at it.
+function alertPost(k, snap) {
+  const ids = snap.docs.map(d => d.id);
+  if (!knownPost[k]) { knownPost[k] = new Set(ids); return }
+  const fresh = snap.docChanges().filter(c => c.type === 'added' && !knownPost[k].has(c.doc.id) && !c.doc.metadata.hasPendingWrites).map(c => c.doc.data()).filter(p => p.byId !== S.me?.id);
+  ids.forEach(i => knownPost[k].add(i));
+  if (!fresh.length || viewing(k) || document.visibilityState !== 'visible') return;
+  if (toastEl.classList.contains('show') && toastEl.querySelector('button')) return;  // don't hide someone's undo
+  const p = fresh[0];
+  toast(k === 'brief' ? `בריף חדש מ${p.by || 'מנהל'}` : fresh.length > 1 ? `${fresh.length} הודעות חדשות` : `${p.by || ''}: ${p.text}`.slice(0, 120));
+}
+const NEW_WINDOW = 2 * 24 * 3600e3;
+function unseen(k) {
+  const t = Math.max(S.seen[k] || 0, Date.now() - NEW_WINDOW);
+  return S.posts[k].filter(p => (p.created || 0) > t && p.byId !== S.me?.id).length;
+}
+function markSeen(k) {
+  const top = Math.max(0, ...S.posts[k].map(p => p.created || 0));
+  if (top > (S.seen[k] || 0)) { S.seen[k] = top; ls.set('po.seen', S.seen) }
+}
+const tabCount = t => t === 'need' ? openReqCount() : unseen(t);
+const boardCount = () => openReqCount() + unseen('brief') + unseen('msg');
+const canDelPost = (k, p) => isAdmin() || (k === 'msg' && p.byId === S.me?.id);
+function postRow(k, p, top) {
+  const del = canDelPost(k, p) ? `<button class="mini danger" data-act="pdel" data-k="${k}" data-id="${esc(p.id)}" aria-label="מחיקה">×</button>` : '';
+  const head = k === 'msg' ? `<b>${esc(p.by || '')}</b> ` : '';
+  return `<div class="row post${top ? ' top' : ''}"><div class="pbody"><div class="pt">${head}${esc(p.text)}</div><span class="un tmeta">${k === 'brief' ? esc(p.by || '') + ' · ' : ''}${when(p.created)}</span></div>${del}</div>`;
+}
+// Only the list part is redrawn, so a live change never wipes what someone is typing.
+function paintBoard() {
+  const el = document.getElementById('blist'); if (!el) return;
+  const k = S.btab, adm = isAdmin();
+  if (k !== 'need' && viewing(k)) markSeen(k);
+  document.querySelectorAll('[data-act=btab]').forEach(b => { const n = tabCount(b.dataset.t); b.innerHTML = BTABS[b.dataset.t] + (n ? `<span class="n">${n}</span>` : '') });
+  const nav = document.querySelector('#nav a[data-v=board]'); if (nav) { const n = boardCount(); nav.innerHTML = 'לוח' + (n ? `<span class="n">${n}</span>` : '') }
+  if (k === 'need') return paintReqs(el);
+  if (!S.boardOk[k]) { el.innerHTML = `<p class="mut small">${k === 'brief' ? 'הבריף עוד לא פעיל' : 'ההודעות עוד לא פעילות'}: מנהל צריך לעדכן את חוקי Firestore. הפרטים ב-README.</p>`; return }
+  const list = S.posts[k];
+  if (!list.length) {
+    el.innerHTML = k === 'brief' ? `<div class="empty"><h2>אין עדיין בריף</h2><p>${adm ? 'כותבים למעלה מה הצוות צריך לדעת למשמרת.' : 'כשמנהל יכתוב בריף למשמרת, הוא יופיע כאן.'}</p></div>`
+      : '<div class="empty"><h2>אין הודעות</h2><p>אפשר לכתוב למעלה הודעה לכל הצוות.</p></div>';
+    return;
+  }
+  el.innerHTML = k === 'brief'
+    ? postRow(k, list[0], true) + (list.length > 1 ? `<div class="sec"><h3 style="font-size:13px;color:var(--g11)">בריפים קודמים</h3>${list.slice(1, 10).map(p => postRow(k, p)).join('')}</div>` : '')
+    : list.map(p => postRow(k, p)).join('');
+}
+function renderBoard(m) {
+  const k = BTABS[S.btab] ? S.btab : (S.btab = 'brief'), adm = isAdmin();
+  const intro = {
+    brief: adm ? 'מה הצוות צריך לדעת למשמרת. הבריף האחרון מופיע לכולם למעלה.' : 'מה צריך לדעת למשמרת, מהמנהלים.',
+    msg: 'הודעות לכל הצוות. כולם רואים, וכל אחד יכול לכתוב.',
+    need: adm ? 'מה הצוות צריך לעבודה: ציוד, כלים, כל מה שחסר. מסמנים כשזה טופל, ומי שביקש רואה את זה.' : 'חסר לך משהו לעבודה? רשת לכיור, סכין, כפפות. כותבים שורה, והמנהלים רואים אותה.'
+  }[k];
+  const form = k === 'brief' ? (adm ? `<form id="bF"><textarea id="bt" rows="4" maxlength="${POST_MAX.brief}" placeholder="למשל: אירוע של 20 איש ב-21:00, נגמר הסלמון, מנה חדשה בתפריט" aria-label="בריף חדש"></textarea><p style="margin:8px 0 0"><button class="btn">פרסום הבריף</button></p></form>` : '')
+    : k === 'msg' ? `<form id="mF"><div class="addx"><input id="mn" maxlength="${POST_MAX.msg}" placeholder="הודעה לכל הצוות" aria-label="הודעה חדשה" autocomplete="off"><button class="btn">שליחה</button></div></form>`
+    : `<form id="rF"><div class="addx"><input id="rn" maxlength="${REQ_MAX}" placeholder="למשל: רשת חדשה לכיור" aria-label="מה צריך" autocomplete="off"><button class="btn">שליחה</button></div></form>`;
+  m.innerHTML = `<h2>לוח</h2><div class="seg" role="group" aria-label="לוח">${Object.entries(BTABS).map(([t, l]) => `<button type="button" data-act="btab" data-t="${t}" aria-pressed="${k === t}">${l}</button>`).join('')}</div>
+  <p class="mut">${intro}</p>${form}<div id="blist" style="margin-top:12px"></div>`;
+  paintBoard();
+}
+async function addPost(k) {
+  const i = k === 'brief' ? $('#bt') : $('#mn'), text = i.value.trim().slice(0, POST_MAX[k]); if (!text) return;
+  i.value = '';
+  const ok = await act(() => setDoc(doc(collection(fs, POST_COL[k])), { text, by: S.me.name, byId: S.me.id, created: Date.now() }), k === 'brief' ? 'הבריף פורסם' : 'ההודעה נשלחה');
+  if (!ok && !i.value) i.value = text;
 }
 
 /* ---------- render ---------- */
@@ -419,14 +500,14 @@ function render(force) {
   const ready = S.state === 'ready';
   me.hidden = !ready; if (ready) me.textContent = S.me.name + ' · יציאה';
   nav.hidden = !ready;
-  let v = S.view; if (!isAdmin() && !['order', 'tasks', 'requests', 'shifts'].includes(v)) v = 'order';
+  let v = S.view; if (!isAdmin() && !['order', 'tasks', 'board', 'shifts'].includes(v)) v = 'order';
   const n = isAdmin() ? new Set(openOrders().map(o => o.vendorId)).size : 0;
   nav.querySelectorAll('a').forEach(a => {
     a.hidden = a.hasAttribute('data-adm') && !isAdmin();
     a.toggleAttribute('aria-current', a.dataset.v === v);
     if (a.dataset.v === 'totals') a.innerHTML = 'להזמנה' + (n ? `<span class="n">${n}</span>` : '');
     if (a.dataset.v === 'tasks') { const k = openTodoCount(); a.innerHTML = 'משימות' + (k ? `<span class="n">${k}</span>` : '') }
-    if (a.dataset.v === 'requests') { const k = openReqCount(); a.innerHTML = 'בקשות' + (k ? `<span class="n">${k}</span>` : '') }
+    if (a.dataset.v === 'board') { const k = boardCount(); a.innerHTML = 'לוח' + (k ? `<span class="n">${k}</span>` : '') }
   });
   const oo = openOrders().length;
   $('#sub').textContent = !ready ? 'מסמנים מה חסר, והכל מצטבר לרשימה אחת לכל ספק.'
@@ -440,7 +521,7 @@ function render(force) {
   else if (v === 'order') renderOrder(m);
   else if (v === 'totals') renderTotals(m);
   else if (v === 'tasks') renderTasks(m);
-  else if (v === 'requests') renderReqs(m);
+  else if (v === 'board') renderBoard(m);
   else if (v === 'shifts') renderShifts(m);
   else if (v === 'history') renderHistory(m);
   else renderManage(m);
@@ -766,6 +847,8 @@ main.addEventListener('click', async e => {
     if (!arm(b, 'למחוק הכל?')) return; const ids = S.todosDone.filter(t => !REPEAT[t.repeat]).map(t => t.id); if (!ids.length) return;
     await act(async () => { const bt = writeBatch(fs); ids.forEach(id => bt.delete(D('todos', id))); await bt.commit() }, plural(ids.length, 'משימה אחת נמחקה', 'משימות נמחקו'));
   }
+  else if (a === 'btab') location.hash = 'board/' + b.dataset.t;
+  else if (a === 'pdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D(POST_COL[b.dataset.k], b.dataset.id)), 'נמחק') }
   else if (a === 'rdone') await doneReq(b.dataset.id);
   else if (a === 'rundo') await act(() => updateDoc(D('requests', b.dataset.id), reopenFields()), 'חזר לפתוחות');
   else if (a === 'rdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('requests', b.dataset.id)), 'הבקשה נמחקה') }
@@ -862,6 +945,8 @@ main.addEventListener('submit', async e => {
   }
   else if (f.id === 'tF') await addTodo();
   else if (f.id === 'rF') await addReq();
+  else if (f.id === 'bF') await addPost('brief');
+  else if (f.id === 'mF') await addPost('msg');
   else if (f.id === 'xF') {
     const n = $('#xn').value.trim(); if (!n) return;
     const q = parseFloat($('#xq').value.replace(',', '.')) || 1;
@@ -913,6 +998,7 @@ $('#sendBtn').addEventListener('click', sendList);
 $('#clearBtn').addEventListener('click', e => { if (!arm(e.currentTarget)) return; delete S.cart[S.vid]; delete S.extra[S.vid]; delete S.note[S.vid]; saveDraft(); render(true) });
 $('#me').addEventListener('click', e => { if (arm(e.currentTarget, 'לחצו שוב ליציאה')) logout() });
 
-function route() { const h = location.hash.slice(1); S.view = ['order', 'totals', 'tasks', 'requests', 'shifts', 'history', 'manage'].includes(h) ? h : 'order'; render(true); scrollTo(0, 0) }
+function route() { const [h, t] = location.hash.slice(1).split('/'); S.view = ['order', 'totals', 'tasks', 'board', 'shifts', 'history', 'manage'].includes(h) ? h : 'order'; if (h === 'board' && BTABS[t]) S.btab = t; render(true); scrollTo(0, 0) }
 addEventListener('hashchange', route);
+document.addEventListener('visibilitychange', () => { if (S.view === 'board' && document.visibilityState === 'visible') paintBoard() });
 route();
