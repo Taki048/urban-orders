@@ -4,6 +4,7 @@ A mobile web app for the bar crew to order produce and handle shifts.
 
 - **Crew**: log in with your 4–6 digit PIN, pick a vendor, tick what's needed (+/− for quantity, add items that aren't listed), and send. An unsent list stays as a draft on that phone until it is sent or reset with "איפוס" (press twice); nothing clears it by itself, and "הזמנה חוזרת" adds to it rather than replacing it. Send which days you can open or close, with notes, and see your shifts.
 - **Everyone**: "משימות" is a shared to-do list. Anyone on the team sees what needs doing, ticks an item when it's done (with undo), and adds items of their own, once or repeating every day, week or month. Managers can delete any task and clear the done ones; others can delete only what they added.
+- **Everyone**: "סטטיסטיקה", also under "משימות", shows how many tasks you did this week or month and per shift; managers see the whole team side by side (below).
 - **Everyone**: "פתיחה" and "סגירה", next to the tasks under "משימות", are checklists for opening and closing. Whoever is on the shift ticks each item as they do it and sees how much is left; the ticks clear by themselves each day. Managers write and order the items.
 - **Managers**: see every open list added up per vendor, send it on WhatsApp or SMS with one tap (each vendor has its own message), and the list moves into the order history. "הזמן" on a vendor's card moves its lists into your own draft on "הזמנה" instead, quantities added up, so you can change and add to them and send them as one list. Until you send, they wait under "בטיוטה אצל מנהל" so nobody orders them twice; "איפוס" on the draft gives them back. Build the weekly shift plan from everyone's availability and send it to the team. Manage vendors, products and the team.
 
@@ -52,6 +53,17 @@ The "משימות" page has three tabs: the tasks, then one checklist per shift 
 - Managers add items, move them up or down, and delete them (× twice). Crew can't change the items.
 - Anyone on the team ticks an item, or unticks it, and the item shows who ticked it and when. A tick counts for that day only: the day turns over at `dayStartHour` (5 AM), so each opening starts with a clean list and nothing has to be reset. An item not ticked today shows who did it last.
 - Each tab shows how much is done today (for example 3/8), and the list says when everything is done.
+
+## Stats
+
+The "משימות" page has a fourth tab, "סטטיסטיקה", for this week, this month or last month.
+
+- **Crew** see their own numbers: how many tasks and checklist items they ticked, how many shifts they had, the average per shift, and the list of what they did.
+- **Managers** see everyone, ranked by how much each person did per shift, with the team's totals on top. A person's card shows their shifts, how many of those shifts they ticked something in, their share of everything the team did, and what they did.
+
+Every tick also writes an entry to Firestore (`done`) in the same write, and unticking removes it, so a repeating task counts once for each day it was done. A task or item counts at most once per work day (the day turns over at `dayStartHour`). Shifts come from the shift plan: who was put on which shift, counting days up to today. Someone who wasn't on the plan in that period shows at the end, by how much they did.
+
+Entries are kept from when this was added. For earlier work, only the latest tick still on each task and checklist item counts. Deploy the rules once after merging, or the tab says it isn't on yet: `npx firebase-tools deploy --only firestore:rules`. Until then, ticking works as before and just isn't counted.
 
 ## Alerts for managers
 
