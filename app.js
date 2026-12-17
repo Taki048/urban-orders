@@ -56,6 +56,8 @@ const S = {
   ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
 };
 const isAdmin = () => S.me?.role === 'admin';
+// Unsent drafts live on this phone until sent or reset with "איפוס". Ask the browser not to clear the site's storage by itself.
+try { navigator.storage?.persist?.().catch(() => {}) } catch { }
 const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note); ls.set('po.taken', S.taken) };
 const vById = id => S.vendors.find(v => v.id === id);
 const prodsOf = vid => S.products.filter(p => p.vendorId === vid);
@@ -422,7 +424,7 @@ function renderOrder(m) {
   const v = vById(S.vid), ps = prodsOf(v.id), c = S.cart[v.id] || {};
   m.innerHTML = `<div class="back"><button class="link" data-act="vback">→ חזרה לספקים</button></div>
   <h2>${esc(v.name)}</h2>
-  ${(S.taken[v.id] || []).length ? `<p class="small mut">${plural(S.taken[v.id].length, 'רשימה אחת מהצוות כבר בפנים', 'רשימות מהצוות כבר בפנים')}. "ניקוי" מחזיר אותן ל"להזמנה".</p>` : ''}
+  ${(S.taken[v.id] || []).length ? `<p class="small mut">${plural(S.taken[v.id].length, 'רשימה אחת מהצוות כבר בפנים', 'רשימות מהצוות כבר בפנים')}. "איפוס" מחזיר אותן ל"להזמנה".</p>` : ''}
   ${ps.length > 8 ? `<input id="flt" type="search" placeholder="חיפוש ב-${ps.length} פריטים" aria-label="חיפוש" value="${esc(S.filter)}" style="margin-top:8px">` : ''}
   <div id="plist" style="margin-top:8px">${ps.length ? ps.map(p => { const q = c[p.id] || 0; return `<div class="row${q ? ' on' : ''}" data-pid="${esc(p.id)}" data-k="${esc((p.name || '').toLowerCase())}"><button class="tick" data-act="tick" data-pid="${esc(p.id)}"><span class="box"></span><span><span class="nm">${esc(p.name)}</span> <span class="un">${esc(p.unit || '')}</span></span></button><div class="step"><button class="m" data-act="dec" data-pid="${esc(p.id)}" aria-label="פחות ${esc(p.name)}">−</button><b>${q ? fmt(q) : ''}</b><button class="p" data-act="inc" data-pid="${esc(p.id)}" aria-label="עוד ${esc(p.name)}">+</button></div></div>` }).join('') : '<p class="mut">אין עדיין מוצרים לספק הזה. אפשר להוסיף למטה.</p>'}</div>
   <div class="sec"><h3>משהו שלא ברשימה?</h3><div id="xlist"></div>
@@ -433,7 +435,7 @@ function renderOrder(m) {
 function applyFilter() { const f = S.filter.trim().toLowerCase(); document.querySelectorAll('#plist .row').forEach(r => r.hidden = !!f && !r.dataset.k.includes(f)) }
 function paintRow(pid) { const r = document.querySelector(`#plist .row[data-pid="${CSS.escape(pid)}"]`); if (!r) return; const q = (S.cart[S.vid] || {})[pid] || 0; r.classList.toggle('on', q > 0); r.querySelector('.step b').textContent = q ? fmt(q) : '' }
 function paintExtras() { const x = S.extra[S.vid] || [], el = $('#xlist'); if (!el) return; el.innerHTML = x.map((it, i) => `<div class="row on"><div class="tick"><span class="box"></span><span class="nm">${esc(it.name)}</span></div><div class="step"><button class="m" data-act="xdec" data-i="${i}" aria-label="פחות">−</button><b>${fmt(it.qty)}</b><button class="p" data-act="xinc" data-i="${i}" aria-label="עוד">+</button></div></div>`).join('') }
-function paintFoot() { const n = draftCount(S.vid), b = $('#sendBtn'); b.textContent = n ? `שליחת רשימה · ${plural(n, 'פריט אחד', 'פריטים')}` : 'שליחת רשימה'; b.disabled = !n; $('#clearBtn').disabled = !n }
+function paintFoot() { const n = draftCount(S.vid), b = $('#sendBtn'); b.textContent = n ? `שליחת רשימה · ${plural(n, 'פריט אחד', 'פריטים')}` : 'שליחת רשימה'; b.disabled = !n; $('#clearBtn').disabled = !n && !(S.note[S.vid] || '').trim() }
 function setQty(pid, q) { const c = S.cart[S.vid] || (S.cart[S.vid] = {}); if (q > 0) c[pid] = q; else delete c[pid]; saveDraft(); paintRow(pid); paintFoot() }
 
 async function sendList() {
@@ -590,7 +592,7 @@ async function giveBack(ids, ok) {
 function heldCard() {
   const hs = heldOrders(); if (!hs.length) return '';
   const by = new Map(); for (const o of hs) { const k = (o.takenById || o.takenBy || '') + '|' + (o.vendorName || ''); if (!by.has(k)) by.set(k, []); by.get(k).push(o) }
-  return `<div class="card"><h3>בטיוטה אצל מנהל</h3><p class="small mut">רשימות שמנהל לקח להזמנה שלו ועוד לא שלח. "ניקוי" בטיוטה מחזיר אותן לכאן.</p>
+  return `<div class="card"><h3>בטיוטה אצל מנהל</h3><p class="small mut">רשימות שמנהל לקח להזמנה שלו ועוד לא שלח. "איפוס" בטיוטה מחזיר אותן לכאן.</p>
   ${[...by.values()].map(os => `<div class="who"><div><b>${esc(os[0].vendorName)}</b> <span class="mut small">· ${os[0].takenById === S.me.id ? 'בטיוטה שלך' : 'אצל ' + esc(os[0].takenBy || 'מנהל')} · ${ago(os[0].takenAt || Date.now())}</span><br><span class="small">${os.map(o => `${esc(o.who)}: ${itemsText(o.items)}`).join('<br>')}</span></div>${os[0].takenById === S.me.id ? `<button class="mini" data-act="pick" data-id="${esc(os[0].vendorId)}" data-go="order">לטיוטה</button>` : `<button class="mini" data-act="giveBack" data-ids="${esc(os.map(o => o.id).join(','))}">החזרה</button>`}</div>`).join('')}</div>`;
 }
 
@@ -764,8 +766,12 @@ main.addEventListener('click', async e => {
   else if (a === 'again') {
     const s = S.sends.find(x => x.id === b.dataset.id); if (!s) return;
     const v = vById(s.vendorId); if (!v) return toast('הספק הזה כבר לא קיים');
-    const c2 = S.cart[v.id] = {}, ex = S.extra[v.id] = [];
-    for (const L of s.lines || []) { const p = prodsOf(v.id).find(p => p.name === L.name); if (p) c2[p.id] = L.qty; else ex.push({ name: L.name, qty: L.qty }) }
+    // Adds to whatever is already in the draft; it never replaces an unsent draft.
+    const c2 = S.cart[v.id] || (S.cart[v.id] = {}), ex = S.extra[v.id] || (S.extra[v.id] = []);
+    for (const L of s.lines || []) {
+      const p = prodsOf(v.id).find(p => p.name === L.name), same = !p && ex.find(x => x.name.trim().toLowerCase() === String(L.name).trim().toLowerCase());
+      if (p) c2[p.id] = (c2[p.id] || 0) + L.qty; else if (same) same.qty += L.qty; else ex.push({ name: L.name, qty: L.qty });
+    }
     saveDraft(); S.vid = v.id; location.hash = 'order';
   }
   else if (a === 'pdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('products', b.dataset.id))) }
@@ -881,10 +887,11 @@ main.addEventListener('change', async e => {
 main.addEventListener('toggle', e => { const d = e.target; if (d.dataset?.open) S.open[d.dataset.open] = d.open }, true);
 $('#sendBtn').addEventListener('click', sendList);
 $('#clearBtn').addEventListener('click', async e => {
-  if (!arm(e.currentTarget)) return;
+  if (!arm(e.currentTarget, 'לאפס הכל?')) return;
   const vid = S.vid, tk = S.taken[vid] || [];
-  if (tk.length && !await giveBack(tk, 'הטיוטה נוקתה והרשימות חזרו ל"להזמנה"')) return;
+  if (tk.length && !await giveBack(tk, 'ההזמנה אופסה והרשימות חזרו ל"להזמנה"')) return;
   delete S.cart[vid]; delete S.extra[vid]; delete S.note[vid]; delete S.taken[vid]; saveDraft(); render(true);
+  if (!tk.length) toast('ההזמנה אופסה');
 });
 $('#me').addEventListener('click', e => { if (arm(e.currentTarget, 'לחצו שוב ליציאה')) logout() });
 
