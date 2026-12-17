@@ -2,9 +2,9 @@
 
 A mobile web app for the bar crew to order produce and handle shifts.
 
-- **Crew**: log in with your 4–6 digit PIN, pick a vendor, tick what's needed (+/− for quantity, add items that aren't listed), and send. Send which days you can open or close, with notes, and see your shifts.
+- **Crew**: log in with your 4–6 digit PIN, pick a vendor, tick what's needed (+/− for quantity, add items that aren't listed), and send. An unsent list stays as a draft on that phone until it is sent or reset with "איפוס" (press twice); nothing clears it by itself, and "הזמנה חוזרת" adds to it rather than replacing it. Send which days you can open or close, with notes, and see your shifts.
 - **Everyone**: "משימות" is a shared to-do list. Anyone on the team sees what needs doing, ticks an item when it's done (with undo), and adds items of their own, once or repeating every day, week or month. Managers can delete any task and clear the done ones; others can delete only what they added.
-- **Managers**: see every open list added up per vendor, send it on WhatsApp or SMS with one tap (each vendor has its own message), and the list moves into the order history. Build the weekly shift plan from everyone's availability and send it to the team. Manage vendors, products and the team.
+- **Managers**: see every open list added up per vendor, send it on WhatsApp or SMS with one tap (each vendor has its own message), and the list moves into the order history. "הזמן" on a vendor's card moves its lists into your own draft on "הזמנה" instead, quantities added up, so you can change and add to them and send them as one list. Until you send, they wait under "בטיוטה אצל מנהל" so nobody orders them twice; "איפוס" on the draft gives them back. Build the weekly shift plan from everyone's availability and send it to the team. Manage vendors, products and the team.
 
 Static site on GitHub Pages; data lives in Firebase (Firestore + anonymous auth), project `urban-orders-e992`.
 
