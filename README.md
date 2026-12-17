@@ -4,8 +4,9 @@ A mobile web app for the bar crew to order produce and handle shifts.
 
 - **Crew**: log in with your 4–6 digit PIN, pick a vendor, tick what's needed (+/− for quantity, add items that aren't listed), and send. Send which days you can open or close, with notes, and see your shifts.
 - **Everyone**: "משימות" is a shared to-do list. Anyone on the team sees what needs doing, ticks an item when it's done (with undo), and adds items of their own, once or repeating every day, week or month. Managers can delete any task and clear the done ones; others can delete only what they added.
-- **Everyone**: "בקשות" is where someone on the crew writes what they need for work that isn't a supplier order, like a new sink strainer or a knife. Managers see all open requests in one list, tick each one when it's handled, and the person who asked sees that it was handled.
 - **Managers**: see every open list added up per vendor, send it on WhatsApp or SMS with one tap (each vendor has its own message), and the list moves into the order history. Build the weekly shift plan from everyone's availability and send it to the team. Manage vendors, products and the team.
+
+Requests ("בקשות"): someone on the crew writes what they need for work that isn't a supplier order, like a new sink strainer or a knife. Managers see all open requests in one list, tick each one when it's handled, and the person who asked sees that it was handled.
 
 Static site on GitHub Pages; data lives in Firebase (Firestore + anonymous auth), project `urban-orders-e992`.
 
