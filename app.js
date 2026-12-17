@@ -53,7 +53,7 @@ const S = {
   vendors: [], products: [], orders: [], users: [], sends: [],
   vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}),
   filter: '', open: {}, pending: false, setup: false, err: '', hv: '',
-  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
+  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', checks: [], chkOk: true, ttab: ls.get('po.ttab', 'tasks'), week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
 };
 const isAdmin = () => S.me?.role === 'admin';
 const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note) };
@@ -160,7 +160,7 @@ async function logout(msg) {
   stopAll();
   try { if (uid) await deleteDoc(D('sessions', uid)) } catch { }
   setBadge(0);
-  Object.assign(S, { ntfy: '', todos: [], todosDone: [], todosRep: [], me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
+  Object.assign(S, { ntfy: '', todos: [], todosDone: [], todosRep: [], checks: [], me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
   location.hash = ''; render(true); if (msg) toast(msg);
 }
 
@@ -289,10 +289,11 @@ function subscribeTodos() {
   on(query(collection(fs, 'todos'), where('done', '==', false)), 'todos');
   on(query(collection(fs, 'todos'), orderBy('doneAt', 'desc'), limit(40)), 'todosDone', l => l.filter(t => t.done));
   on(query(collection(fs, 'todos'), where('repeat', 'in', Object.keys(REPEAT))), 'todosRep');
+  subscribeChecks();
 }
 // The open-task count in the menu; recomputed on a timer too, so repeating tasks reappear after midnight.
 const openTodoCount = () => todoLists().open.length;
-setInterval(() => { if (S.state === 'ready' && S.todosRep.length) { render(); paintTasks() } }, 5 * 60e3);
+setInterval(() => { if (S.state === 'ready' && (S.todosRep.length || S.checks.length)) { render(); paintTasks(); paintChecks() } }, 5 * 60e3);
 const canDelTodo = t => isAdmin() || t.byId === S.me?.id;
 function todoRow(t) {
   const del = canDelTodo(t) ? `<button class="mini danger" data-act="tdel" data-id="${esc(t.id)}" aria-label="מחיקת ${esc(t.text)}">×</button>` : '';
@@ -310,7 +311,9 @@ function paintTasks() {
     + (done.length ? `<div class="sec"><div class="chead"><h3 style="font-size:13px;color:var(--g11)">בוצע לאחרונה</h3>${isAdmin() && clearable ? '<button class="mini danger" data-act="tclear">מחיקת מה שבוצע</button>' : ''}</div>${done.map(todoRow).join('')}</div>` : '');
 }
 function renderTasks(m) {
-  m.innerHTML = `<h2>משימות</h2><p class="mut">מה צריך לעשות במשמרת. מסמנים כשסיימתם, וכל אחד יכול להוסיף משימה.</p>
+  const tab = ttab();
+  if (tab !== 'tasks') return renderChecklist(m, tab);
+  m.innerHTML = `${ttabsHtml()}<h2>משימות</h2><p class="mut">מה צריך לעשות במשמרת. מסמנים כשסיימתם, וכל אחד יכול להוסיף משימה.</p>
   <form id="tF"><div class="addx"><input id="tn" maxlength="${TODO_MAX}" placeholder="משימה חדשה, למשל לנקות את המקרר" aria-label="משימה חדשה" autocomplete="off"><button class="btn">הוספה</button></div>
   <div class="seg" role="group" aria-label="חוזרת?">${[['', 'פעם אחת'], ...Object.entries(REPEAT)].map(([k, l]) => `<button type="button" data-act="trep" data-r="${k}" aria-pressed="${S.trep === k}">${l}</button>`).join('')}</div></form>
   <div id="tlist" style="margin-top:12px"></div>`;
@@ -327,6 +330,69 @@ const undoneFields = () => ({ done: false, doneBy: deleteField(), doneById: dele
 async function doneTodo(id) {
   const t = todoById(id); if (!t) return;
   await act(() => updateDoc(D('todos', id), { done: true, doneBy: S.me.name, doneById: S.me.id, doneAt: Date.now() }), `בוצע: ${t.text}`, () => act(() => updateDoc(D('todos', id), undoneFields()), 'חזר לרשימה'));
+}
+
+/* ---------- opening and closing checklists ---------- */
+// A fixed list per shift (פתיחה, סגירה: the shifts in config.js) that managers write once. Whoever is on the shift
+// ticks each item as they do it, so they can check themselves that nothing was missed. Ticks count for the day only:
+// like a daily task, an item is "done" when it was ticked since the day turned over (CONFIG.dayStartHour), so every
+// morning the lists start clean with nothing to reset. Each tick keeps who did it and when, for managers to see.
+// Crew can tick and untick; only managers add, remove or reorder items. Own error handler, like the tasks list.
+const CHK_MAX = 200;
+const isChecked = c => (c.doneAt || 0) >= periodStart('daily');
+const chkItems = k => S.checks.filter(c => c.list === k).sort((a, b) => (a.sort || 0) - (b.sort || 0) || (a.created || 0) - (b.created || 0));
+const ttab = () => SHIFTS.some(x => x.k === S.ttab) ? S.ttab : 'tasks';
+function subscribeChecks() {
+  unsubs.push(onSnapshot(collection(fs, 'checks'), s => { S.checks = s.docs.map(d => ({ id: d.id, ...d.data() })); S.chkOk = true; render(); paintChecks() },
+    e => { console.error(e); S.chkOk = false; render(); paintChecks() }));
+}
+// Tabs on top of the tasks page: the to-do list, then one checklist per shift with how much of it is done today.
+function ttabsHtml() {
+  const t = ttab(), cnt = k => { const l = chkItems(k); return l.length ? ` <small>${l.filter(isChecked).length}/${l.length}</small>` : '' };
+  return `<div class="seg ttabs" role="group" aria-label="משימות וצ׳קליסטים"><button type="button" data-act="ttab" data-t="tasks" aria-pressed="${t === 'tasks'}">משימות</button>${SHIFTS.map(x => `<button type="button" data-act="ttab" data-t="${esc(x.k)}" aria-pressed="${t === x.k}">${esc(x.label)}${cnt(x.k)}</button>`).join('')}</div>`;
+}
+function chkRow(c, i, n) {
+  const on = isChecked(c), adm = isAdmin();
+  const meta = on ? `סומן ע״י ${esc(c.doneBy || '')} · ${when(c.doneAt)}` : c.doneAt ? `לאחרונה: ${esc(c.doneBy || '')} · ${when(c.doneAt)}` : '';
+  const tools = adm ? `<span class="ctools"><button class="mini" data-act="cup" data-id="${esc(c.id)}" aria-label="להעלות: ${esc(c.text)}"${i ? '' : ' disabled'}>↑</button><button class="mini" data-act="cdown" data-id="${esc(c.id)}" aria-label="להוריד: ${esc(c.text)}"${i < n - 1 ? '' : ' disabled'}>↓</button><button class="mini danger" data-act="cdel" data-id="${esc(c.id)}" aria-label="מחיקת ${esc(c.text)}">×</button></span>` : '';
+  return `<div class="row todo${on ? ' on' : ''}"><button class="tick" data-act="${on ? 'cundo' : 'cdone'}" data-id="${esc(c.id)}" aria-pressed="${on}" aria-label="${on ? 'ביטול הסימון' : 'סימון שבוצע'}: ${esc(c.text)}"><span class="box"></span><span><span class="nm">${esc(c.text)}</span>${meta ? `<span class="un tmeta">${meta}</span>` : ''}</span></button>${tools}</div>`;
+}
+// Only the list and the tab counts are redrawn, so a live tick never wipes what a manager is typing.
+function paintChecks() {
+  const tabs = document.querySelector('.ttabs'); if (tabs) tabs.outerHTML = ttabsHtml();
+  const el = document.getElementById('clist'); if (!el) return;
+  if (!S.chkOk) { el.innerHTML = '<p class="mut small">הצ׳קליסטים עוד לא פעילים: מנהל צריך לעדכן את חוקי Firestore. הפרטים ב-README.</p>'; return }
+  const k = el.dataset.list, l = chkItems(k), d = l.filter(isChecked).length;
+  if (!l.length) { el.innerHTML = `<div class="empty"><h2>הצ׳קליסט ריק</h2><p>${isAdmin() ? 'הוסיפו למעלה את מה שצריך לעשות, פריט אחרי פריט.' : 'מנהל עוד לא הוסיף פריטים לצ׳קליסט הזה.'}</p></div>`; return }
+  el.innerHTML = `<div class="cprog${d === l.length ? ' all' : ''}"><div class="chead"><b>${d === l.length ? 'הכל בוצע היום' : `${d} מתוך ${l.length} בוצעו היום`}</b></div><div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="${l.length}" aria-valuenow="${d}" aria-label="התקדמות"><i style="width:${Math.round(100 * d / l.length)}%"></i></div></div>`
+    + l.map((c, i) => chkRow(c, i, l.length)).join('');
+}
+function renderChecklist(m, k) {
+  const label = SHIFTS.find(x => x.k === k)?.label || k;
+  m.innerHTML = `${ttabsHtml()}<h2>צ׳קליסט ${esc(label)}</h2><p class="mut">מסמנים כל דבר שעשיתם ב${esc(label)}, ככה בודקים ששום דבר לא נשכח. הסימונים מתאפסים כל יום ב-${DAY_START}:00.</p>
+  ${isAdmin() ? `<form id="cF"><div class="addx"><input id="cn" maxlength="${CHK_MAX}" placeholder="פריט חדש, למשל להדליק את המזגן" aria-label="פריט חדש לצ׳קליסט ${esc(label)}" autocomplete="off"><button class="btn">הוספה</button></div></form>` : ''}
+  <div id="clist" data-list="${esc(k)}" style="margin-top:12px"></div>`;
+  paintChecks();
+}
+async function addCheck() {
+  const k = ttab(), i = $('#cn'), text = i.value.trim().slice(0, CHK_MAX); if (!text || k === 'tasks') return;
+  i.value = ''; const l = chkItems(k), sort = l.length ? Math.max(...l.map(c => c.sort || 0)) + 1 : 1;
+  await act(() => setDoc(doc(collection(fs, 'checks')), { list: k, text, sort, by: S.me.name, byId: S.me.id, created: Date.now() }), 'הפריט נוסף');
+}
+const chkFields = () => ({ doneBy: deleteField(), doneById: deleteField(), doneAt: deleteField() });
+async function tickCheck(id, on) {
+  const c = S.checks.find(x => x.id === id); if (!c) return;
+  if (!on) return act(() => updateDoc(D('checks', id), chkFields()), 'הסימון בוטל');
+  await act(() => updateDoc(D('checks', id), { doneBy: S.me.name, doneById: S.me.id, doneAt: Date.now() }), `בוצע: ${c.text}`,
+    () => act(() => updateDoc(D('checks', id), chkFields()), 'הסימון בוטל'));
+}
+// Swap with the neighbour above or below, in one write.
+async function moveCheck(id, dir) {
+  const c = S.checks.find(x => x.id === id); if (!c) return;
+  const l = chkItems(c.list), i = l.indexOf(c), o = l[i + dir]; if (!o) return;
+  const bt = writeBatch(fs);
+  l.forEach((x, j) => { const want = j === i ? i + dir + 1 : j === i + dir ? i + 1 : j + 1; if (x.sort !== want) bt.update(D('checks', x.id), { sort: want }) });
+  await act(() => bt.commit());
 }
 
 /* ---------- render ---------- */
@@ -678,6 +744,10 @@ main.addEventListener('click', async e => {
   else if (a === 'ntfyCopy') { try { await navigator.clipboard.writeText(S.ntfy); toast('שם הערוץ הועתק') } catch { toast('לא הצלחתי להעתיק. אפשר לסמן ולהעתיק ידנית.') } }
   else if (a === 'ntfyTest') { b.disabled = true; const ok = await pushNtfy('בדיקה מ' + (CONFIG.title || 'האפליקציה'), 'ככה תיראה התראה על רשימה חדשה מהצוות.'); b.disabled = false; toast(ok ? 'נשלחה התראת בדיקה' : 'השליחה ל-ntfy נכשלה. בדקו את החיבור.') }
   else if (a === 'trep') { S.trep = b.dataset.r; b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)) }
+  else if (a === 'ttab') { S.ttab = b.dataset.t; ls.set('po.ttab', S.ttab); render(true) }
+  else if (a === 'cdone' || a === 'cundo') await tickCheck(b.dataset.id, a === 'cdone');
+  else if (a === 'cup' || a === 'cdown') await moveCheck(b.dataset.id, a === 'cup' ? -1 : 1);
+  else if (a === 'cdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('checks', b.dataset.id)), 'הפריט נמחק') }
   else if (a === 'tdone') await doneTodo(b.dataset.id);
   else if (a === 'tundo') await act(() => updateDoc(D('todos', b.dataset.id), undoneFields()), 'חזר לרשימה');
   else if (a === 'tdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('todos', b.dataset.id)), 'המשימה נמחקה') }
@@ -773,6 +843,7 @@ main.addEventListener('submit', async e => {
     catch (e2) { console.error(e2); toast(e2.code === 'permission-denied' ? 'האפליקציה כבר הוגדרה. בקשו ממנהל להוסיף אתכם.' : errMsg(e2)) }
   }
   else if (f.id === 'tF') await addTodo();
+  else if (f.id === 'cF') await addCheck();
   else if (f.id === 'xF') {
     const n = $('#xn').value.trim(); if (!n) return;
     const q = parseFloat($('#xq').value.replace(',', '.')) || 1;
