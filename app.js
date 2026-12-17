@@ -53,7 +53,7 @@ const S = {
   vendors: [], products: [], orders: [], users: [], sends: [],
   vid: null, cart: ls.get('po.cart', {}), extra: ls.get('po.extra', {}), note: ls.get('po.note', {}),
   filter: '', open: {}, pending: false, setup: false, err: '', hv: '',
-  ntfy: '', ntfyOk: true, week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
+  ntfy: '', ntfyOk: true, todos: [], todosDone: [], todosRep: [], todoOk: true, trep: '', week: nextWeek, myAvail: null, avDraft: null, avDirty: false, allAvail: [], plan: null
 };
 const isAdmin = () => S.me?.role === 'admin';
 const saveDraft = () => { ls.set('po.cart', S.cart); ls.set('po.extra', S.extra); ls.set('po.note', S.note) };
@@ -134,6 +134,7 @@ function subscribe() {
   // The ntfy channel for alerts on closed phones. Its own error handler: if the rules aren't deployed yet, only alerts are off.
   unsubs.push(onSnapshot(D('settings', 'alerts'), s => { S.ntfy = s.exists() ? String(s.data().ntfy || '') : ''; S.ntfyOk = true; render() }, e => { console.error(e); S.ntfy = ''; S.ntfyOk = false; render() }));
   unsubs.push(live(query(collection(fs, 'products'), orderBy('sort')), 'products'));
+  subscribeTodos();
   if (isAdmin()) {
     unsubs.push(onSnapshot(query(collection(fs, 'orders'), where('status', '==', 'open')), s => { S.orders = s.docs.map(d => ({ id: d.id, ...d.data() })); banner(''); render(); alertNew(s) }, fail));
     startAlerts();
@@ -159,7 +160,7 @@ async function logout(msg) {
   stopAll();
   try { if (uid) await deleteDoc(D('sessions', uid)) } catch { }
   setBadge(0);
-  Object.assign(S, { ntfy: '', me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
+  Object.assign(S, { ntfy: '', todos: [], todosDone: [], todosRep: [], me: null, orders: [], users: [], vendors: [], products: [], sends: [], state: 'login', vid: null });
   location.hash = ''; render(true); if (msg) toast(msg);
 }
 
@@ -256,6 +257,78 @@ async function ntfyNew(b) {
   await act(() => setDoc(D('settings', 'alerts'), { ntfy: t, by: S.me.name, at: Date.now() }), 'הערוץ נוצר. עכשיו נרשמים אליו באפליקציית ntfy');
 }
 
+/* ---------- tasks: a shared to-do list for the team ---------- */
+// Everyone on the team sees what needs doing, ticks off what they did and adds their own items. Open tasks are
+// listened to in full; done ones only the latest 40, so the list never grows without end. Managers can delete
+// any task and clear the done ones; others can delete only tasks they added.
+// Own error handlers: if the new rules aren't deployed yet, only this list is off (nobody gets logged out).
+const TODO_MAX = 200;
+// Repeating tasks come back by themselves: one ticked today/this week/this month counts as done until the next
+// day, week (from Sunday) or month starts. Nothing has to be reset: "done" is worked out from when it was ticked.
+// A bar's day ends late, so the day turns over at CONFIG.dayStartHour (5 AM unless set).
+const REPEAT = { daily: 'כל יום', weekly: 'כל שבוע', monthly: 'כל חודש' };
+const REPEAT_DONE = { daily: 'היום', weekly: 'השבוע', monthly: 'החודש' };
+const DAY_START = Number.isFinite(CONFIG.dayStartHour) ? CONFIG.dayStartHour : 5;
+function periodStart(rep, now = new Date()) {
+  const d = new Date(now.getTime() - DAY_START * 3600e3), day = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const s = rep === 'weekly' ? weekStart(day) : rep === 'monthly' ? new Date(d.getFullYear(), d.getMonth(), 1) : day;
+  return new Date(s.getFullYear(), s.getMonth(), s.getDate(), DAY_START).getTime();
+}
+const isDone = t => !!t.done && (!REPEAT[t.repeat] || (t.doneAt || 0) >= periodStart(t.repeat));
+// Open tasks first (newest on top), then the done ones (latest first). Repeating tasks come from their own listener.
+function todoLists() {
+  const rep = S.todosRep.filter(t => REPEAT[t.repeat]), ids = new Set(rep.map(t => t.id));
+  const once = t => !ids.has(t.id) && !REPEAT[t.repeat];
+  const open = [...rep.filter(t => !isDone(t)), ...S.todos.filter(once)].sort((a, b) => (b.created || 0) - (a.created || 0));
+  const done = [...rep.filter(isDone), ...S.todosDone.filter(once)].sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0));
+  return { open, done };
+}
+function subscribeTodos() {
+  const off = e => { console.error(e); S.todoOk = false; render(); paintTasks() };
+  const on = (q, key, f = x => x) => unsubs.push(onSnapshot(q, s => { S[key] = f(s.docs.map(d => ({ id: d.id, ...d.data() }))); S.todoOk = true; render(); paintTasks() }, off));
+  on(query(collection(fs, 'todos'), where('done', '==', false)), 'todos');
+  on(query(collection(fs, 'todos'), orderBy('doneAt', 'desc'), limit(40)), 'todosDone', l => l.filter(t => t.done));
+  on(query(collection(fs, 'todos'), where('repeat', 'in', Object.keys(REPEAT))), 'todosRep');
+}
+// The open-task count in the menu; recomputed on a timer too, so repeating tasks reappear after midnight.
+const openTodoCount = () => todoLists().open.length;
+setInterval(() => { if (S.state === 'ready' && S.todosRep.length) { render(); paintTasks() } }, 5 * 60e3);
+const canDelTodo = t => isAdmin() || t.byId === S.me?.id;
+function todoRow(t) {
+  const del = canDelTodo(t) ? `<button class="mini danger" data-act="tdel" data-id="${esc(t.id)}" aria-label="מחיקת ${esc(t.text)}">×</button>` : '';
+  const done = isDone(t), rep = REPEAT[t.repeat];
+  const meta = done ? `בוצע${rep ? ' ' + REPEAT_DONE[t.repeat] : ''}${t.doneBy ? ' ע״י ' + esc(t.doneBy) : ''} · ${when(t.doneAt)}`
+    : rep && t.doneAt ? `לאחרונה: ${esc(t.doneBy || '')} · ${when(t.doneAt)}` : `${esc(t.by || '')} · ${when(t.created)}`;
+  return `<div class="row todo${done ? ' on' : ''}"><button class="tick" data-act="${done ? 'tundo' : 'tdone'}" data-id="${esc(t.id)}" aria-pressed="${done}" aria-label="${done ? 'להחזיר לרשימה' : 'סימון שבוצע'}: ${esc(t.text)}"><span class="box"></span><span><span class="nm">${esc(t.text)}</span>${rep ? ` <span class="tag">${rep}</span>` : ''}<span class="un tmeta">${meta}</span></span></button>${del}</div>`;
+}
+// Only the lists are redrawn, so a live change never wipes what someone is typing in the "add" box.
+function paintTasks() {
+  const el = document.getElementById('tlist'); if (!el) return;
+  if (!S.todoOk) { el.innerHTML = '<p class="mut small">רשימת המשימות עוד לא פעילה: מנהל צריך לעדכן את חוקי Firestore. הפרטים ב-README.</p>'; return }
+  const { open, done } = todoLists(), clearable = done.some(t => !REPEAT[t.repeat]);
+  el.innerHTML = (open.length ? open.map(todoRow).join('') : `<div class="empty"><h2>אין משימות פתוחות</h2><p>כל מה שצריך לעשות יופיע כאן. אפשר להוסיף משימה למעלה.</p></div>`)
+    + (done.length ? `<div class="sec"><div class="chead"><h3 style="font-size:13px;color:var(--g11)">בוצע לאחרונה</h3>${isAdmin() && clearable ? '<button class="mini danger" data-act="tclear">מחיקת מה שבוצע</button>' : ''}</div>${done.map(todoRow).join('')}</div>` : '');
+}
+function renderTasks(m) {
+  m.innerHTML = `<h2>משימות</h2><p class="mut">מה צריך לעשות במשמרת. מסמנים כשסיימתם, וכל אחד יכול להוסיף משימה.</p>
+  <form id="tF"><div class="addx"><input id="tn" maxlength="${TODO_MAX}" placeholder="משימה חדשה, למשל לנקות את המקרר" aria-label="משימה חדשה" autocomplete="off"><button class="btn">הוספה</button></div>
+  <div class="seg" role="group" aria-label="חוזרת?">${[['', 'פעם אחת'], ...Object.entries(REPEAT)].map(([k, l]) => `<button type="button" data-act="trep" data-r="${k}" aria-pressed="${S.trep === k}">${l}</button>`).join('')}</div></form>
+  <div id="tlist" style="margin-top:12px"></div>`;
+  paintTasks();
+}
+async function addTodo() {
+  const i = $('#tn'), text = i.value.trim().slice(0, TODO_MAX); if (!text) return;
+  i.value = ''; const rep = REPEAT[S.trep] ? S.trep : '';
+  const d = { text, by: S.me.name, byId: S.me.id, created: Date.now(), done: false }; if (rep) d.repeat = rep;
+  await act(() => setDoc(doc(collection(fs, 'todos')), d), rep ? `המשימה נוספה, חוזרת ${REPEAT[rep]}` : 'המשימה נוספה');
+}
+const todoById = id => S.todosRep.find(t => t.id === id) || S.todos.find(t => t.id === id) || S.todosDone.find(t => t.id === id);
+const undoneFields = () => ({ done: false, doneBy: deleteField(), doneById: deleteField(), doneAt: deleteField() });
+async function doneTodo(id) {
+  const t = todoById(id); if (!t) return;
+  await act(() => updateDoc(D('todos', id), { done: true, doneBy: S.me.name, doneById: S.me.id, doneAt: Date.now() }), `בוצע: ${t.text}`, () => act(() => updateDoc(D('todos', id), undoneFields()), 'חזר לרשימה'));
+}
+
 /* ---------- render ---------- */
 function banner(t) { $('#banner').innerHTML = t ? `<div class="banner">${esc(t)}</div>` : '' }
 function focusedInput() { const a = document.activeElement; return a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && $('#main').contains(a) }
@@ -267,12 +340,13 @@ function render(force) {
   const ready = S.state === 'ready';
   me.hidden = !ready; if (ready) me.textContent = S.me.name + ' · יציאה';
   nav.hidden = !ready;
-  let v = S.view; if (!isAdmin() && !['order', 'shifts'].includes(v)) v = 'order';
+  let v = S.view; if (!isAdmin() && !['order', 'tasks', 'shifts'].includes(v)) v = 'order';
   const n = isAdmin() ? new Set(openOrders().map(o => o.vendorId)).size : 0;
   nav.querySelectorAll('a').forEach(a => {
     a.hidden = a.hasAttribute('data-adm') && !isAdmin();
     a.toggleAttribute('aria-current', a.dataset.v === v);
     if (a.dataset.v === 'totals') a.innerHTML = 'להזמנה' + (n ? `<span class="n">${n}</span>` : '');
+    if (a.dataset.v === 'tasks') { const k = openTodoCount(); a.innerHTML = 'משימות' + (k ? `<span class="n">${k}</span>` : '') }
   });
   const oo = openOrders().length;
   $('#sub').textContent = !ready ? 'מסמנים מה חסר, והכל מצטבר לרשימה אחת לכל ספק.'
@@ -285,6 +359,7 @@ function render(force) {
   else if (S.state === 'newpin') renderNewPin(m);
   else if (v === 'order') renderOrder(m);
   else if (v === 'totals') renderTotals(m);
+  else if (v === 'tasks') renderTasks(m);
   else if (v === 'shifts') renderShifts(m);
   else if (v === 'history') renderHistory(m);
   else renderManage(m);
@@ -602,6 +677,14 @@ main.addEventListener('click', async e => {
   else if (a === 'ntfyNew') await ntfyNew(b);
   else if (a === 'ntfyCopy') { try { await navigator.clipboard.writeText(S.ntfy); toast('שם הערוץ הועתק') } catch { toast('לא הצלחתי להעתיק. אפשר לסמן ולהעתיק ידנית.') } }
   else if (a === 'ntfyTest') { b.disabled = true; const ok = await pushNtfy('בדיקה מ' + (CONFIG.title || 'האפליקציה'), 'ככה תיראה התראה על רשימה חדשה מהצוות.'); b.disabled = false; toast(ok ? 'נשלחה התראת בדיקה' : 'השליחה ל-ntfy נכשלה. בדקו את החיבור.') }
+  else if (a === 'trep') { S.trep = b.dataset.r; b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)) }
+  else if (a === 'tdone') await doneTodo(b.dataset.id);
+  else if (a === 'tundo') await act(() => updateDoc(D('todos', b.dataset.id), undoneFields()), 'חזר לרשימה');
+  else if (a === 'tdel') { if (!arm(b, '?')) return; await act(() => deleteDoc(D('todos', b.dataset.id)), 'המשימה נמחקה') }
+  else if (a === 'tclear') {
+    if (!arm(b, 'למחוק הכל?')) return; const ids = S.todosDone.filter(t => !REPEAT[t.repeat]).map(t => t.id); if (!ids.length) return;
+    await act(async () => { const bt = writeBatch(fs); ids.forEach(id => bt.delete(D('todos', id))); await bt.commit() }, plural(ids.length, 'משימה אחת נמחקה', 'משימות נמחקו'));
+  }
   else if (a === 'mtab') { S.mtab = b.dataset.t; render(true) }
   else if (a === 'stab') { S.stab = b.dataset.t; render(true) }
   else if (a === 'send') {
@@ -689,6 +772,7 @@ main.addEventListener('submit', async e => {
     try { await b.commit(); S.setup = false; document.activeElement?.blur(); const u = await getDoc(D('users', pin)); setMe(pin, u.data()); toast('ברוכים הבאים! הוסיפו את הצוות בניהול → צוות') }
     catch (e2) { console.error(e2); toast(e2.code === 'permission-denied' ? 'האפליקציה כבר הוגדרה. בקשו ממנהל להוסיף אתכם.' : errMsg(e2)) }
   }
+  else if (f.id === 'tF') await addTodo();
   else if (f.id === 'xF') {
     const n = $('#xn').value.trim(); if (!n) return;
     const q = parseFloat($('#xq').value.replace(',', '.')) || 1;
@@ -740,6 +824,6 @@ $('#sendBtn').addEventListener('click', sendList);
 $('#clearBtn').addEventListener('click', e => { if (!arm(e.currentTarget)) return; delete S.cart[S.vid]; delete S.extra[S.vid]; delete S.note[S.vid]; saveDraft(); render(true) });
 $('#me').addEventListener('click', e => { if (arm(e.currentTarget, 'לחצו שוב ליציאה')) logout() });
 
-function route() { const h = location.hash.slice(1); S.view = ['order', 'totals', 'shifts', 'history', 'manage'].includes(h) ? h : 'order'; render(true); scrollTo(0, 0) }
+function route() { const h = location.hash.slice(1); S.view = ['order', 'totals', 'tasks', 'shifts', 'history', 'manage'].includes(h) ? h : 'order'; render(true); scrollTo(0, 0) }
 addEventListener('hashchange', route);
 route();

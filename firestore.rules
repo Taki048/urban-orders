@@ -3,7 +3,7 @@ rules_version = '2';
 //  - Anyone opening the site gets an anonymous Firebase sign-in, but sees nothing until they enter a valid PIN.
 //  - A user's document id is their 4-6 digit PIN (or p-... for someone added without one). Logging in writes /sessions/{uid} = {pin}.
 //  - Crew: read vendors/products, create their own lists, see and delete their own open lists,
-//    send their own availability and read published shift plans.
+//    send their own availability, read published shift plans, and read, add and tick off team tasks.
 //  - Managers (role 'admin'): everything, including the team and all lists.
 //  - The very first manager is created once through /meta/setup; after that only managers add people.
 service cloud.firestore {
@@ -96,6 +96,26 @@ service cloud.firestore {
     match /settings/{id} {
       allow read: if member();
       allow write: if admin();
+    }
+
+    // Tasks: a shared to-do list. Everyone on the team reads it, adds items in their own name (once, or repeating
+    // daily, weekly or monthly) and ticks items done (or back) in their own name, without changing the text. Managers can do anything; others delete only what they added.
+    match /todos/{id} {
+      allow read: if member();
+      allow create: if member()
+        && request.resource.data.keys().hasOnly(['text', 'by', 'byId', 'created', 'done', 'repeat'])
+        && request.resource.data.get('repeat', 'daily') in ['daily', 'weekly', 'monthly']
+        && request.resource.data.byId == me().id
+        && request.resource.data.done == false
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 200;
+      allow update: if admin() || (member()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['done', 'doneBy', 'doneById', 'doneAt'])
+        && ((request.resource.data.done == true && request.resource.data.doneById == me().id
+             && request.resource.data.doneAt is number)
+          || (request.resource.data.done == false
+             && !request.resource.data.keys().hasAny(['doneBy', 'doneById', 'doneAt']))));
+      allow delete: if admin() || (member() && resource.data.byId == me().id);
     }
 
     // Shift plans: managers build them, everyone reads.
