@@ -88,6 +88,8 @@ textarea{min-height:80px;resize:vertical}
 .step button.p{color:var(--or)}
 .step b{min-width:34px;text-align:center;font:600 18px var(--mono)}
 .row:not(.on) .step .m{visibility:hidden}
+.todo .tmeta{display:block;font-size:13px}
+.todo.on .nm{font-weight:500;color:var(--g10);text-decoration:line-through;text-decoration-color:var(--g7)}
 .addx{display:flex;gap:8px;margin-top:10px}
 .addx input:first-child{flex:1}
 .addx input.q{width:80px;flex:none}
@@ -201,6 +203,7 @@ details[open]>summary::before{transform:rotate(-90deg)}
     <nav id="nav" hidden aria-label="תפריט">
       <a href="#order" data-v="order">הזמנה</a>
       <a href="#totals" data-v="totals" data-adm>להזמנה</a>
+      <a href="#tasks" data-v="tasks">משימות</a>
       <a href="#shifts" data-v="shifts">משמרות</a>
       <a href="#history" data-v="history" data-adm>היסטוריה</a>
       <a href="#manage" data-v="manage" data-adm>ניהול</a>

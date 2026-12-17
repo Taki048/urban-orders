@@ -11,6 +11,7 @@ export default {
   countryCode: '972',                  // turns 050-1234567 into a WhatsApp number
   messageHead: 'היי הזמנה לאורבן:',    // default first line of a vendor message (each vendor can change it in ניהול)
   shifts: [{ k: 'open', label: 'פתיחה' }, { k: 'close', label: 'סגירה' }],
+  dayStartHour: 5,                     // repeating tasks: the day (and week, month) turns over at 5 AM, after closing
 
   emulator: location.hostname === 'localhost' && location.search.includes('emu')  // local testing only
 };

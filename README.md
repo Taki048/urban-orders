@@ -3,6 +3,7 @@
 A mobile web app for the bar crew to order produce and handle shifts.
 
 - **Crew**: log in with your 4–6 digit PIN, pick a vendor, tick what's needed (+/− for quantity, add items that aren't listed), and send. Send which days you can open or close, with notes, and see your shifts.
+- **Everyone**: "משימות" is a shared to-do list. Anyone on the team sees what needs doing, ticks an item when it's done (with undo), and adds items of their own, once or repeating every day, week or month. Managers can delete any task and clear the done ones; others can delete only what they added.
 - **Managers**: see every open list added up per vendor, send it on WhatsApp or SMS with one tap (each vendor has its own message), and the list moves into the order history. Build the weekly shift plan from everyone's availability and send it to the team. Manage vendors, products and the team.
 
 Static site on GitHub Pages; data lives in Firebase (Firestore + anonymous auth), project `urban-orders-e992`.
@@ -24,6 +25,12 @@ Each user's document in `users` is keyed by their 4–6 digit PIN. Logging in li
 Codes a manager sets are temporary: on first login the person must choose their own (weak ones like 1111 or 1234 are refused), and managers can't see personal codes in the app. A PIN is convenient, not strong: a 4-digit PIN can be guessed by anyone who tries enough. Use 6 digits for managers. First-admin setup is closed once `meta/setup` exists; open `?setup` on a fresh project to make the first manager.
 
 Managers see a warning on a vendor's card, and must confirm before sending, if someone else already ordered from that vendor in the last 12 hours.
+
+## Tasks
+
+The to-do list lives in Firestore (`todos`). Deploy the rules once after merging, or the "משימות" page says the list isn't on yet: `npx firebase-tools deploy --only firestore:rules`. The page shows every open task and the latest 40 done ones.
+
+A repeating task stays on the list: ticked, it counts as done for that day, week (from Sunday) or month, and comes back by itself when the next one starts. The day turns over at 5 AM, so a task ticked at closing still counts for that night; change `dayStartHour` in `config.js` to move it. "מחיקת מה שבוצע" never deletes repeating tasks; delete one with its ×.
 
 ## Alerts for managers
 
